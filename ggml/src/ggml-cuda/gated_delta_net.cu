@@ -13,7 +13,7 @@ static constexpr __host__ __device__ int gdn_cols_per_warp(int arch, int S_v, bo
     (void) arch; (void) S_v; (void) KDA;
     return 1;
 #else
-    return GGML_CUDA_CC_IS_NVIDIA(arch) && arch >= GGML_CUDA_CC_AMPERE && S_v == 128 && !KDA ? 4 : 1;
+    return GGML_CUDA_CC_IS_NVIDIA(arch) && arch >= GGML_CUDA_CC_PASCAL && S_v == 128 && !KDA ? 4 : 1;
 #endif
 }
 
@@ -373,7 +373,7 @@ static void launch_gated_delta_net(
             }
             if constexpr (keep_rs_t && !KDA) {
                 if (l8_enabled && GGML_CUDA_CC_IS_NVIDIA(cc) &&
-                    ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && warp_size == 32 &&
+                    ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_PASCAL && warp_size == 32 &&
                     cols_per_warp == 4 && n_tokens >= GDN_L8V_MIN_TOKENS && n_tokens <= GDN_L8V_MAX_TOKENS) {
                     ggml_cuda_kernel_launch(gated_delta_net_l8v_cuda<RAW, G_PRECOMPUTED>, launch_params, q_d, k_d,
                                             v_d, g_d, b_d, rb_d, ra_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
