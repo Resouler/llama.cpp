@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-windows-sm61:
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
       - name: Checkout prism branch
         uses: actions/checkout@v4
@@ -18,7 +18,7 @@ jobs:
 
       - name: Configure CMake for GTX 1070 Ti (sm_61)
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -B build `
             -DGGML_CUDA=ON `
             -DCMAKE_CUDA_ARCHITECTURES="61" `
             -DGGML_CUDA_FORCE_MMQ=ON `
