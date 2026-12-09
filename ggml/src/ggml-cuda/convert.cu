@@ -73,7 +73,12 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
         const half    d = *b0;
         const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 620)
+        const float  df = __half2float(d);
+        y2[iy/2 + threadIdx.x] = make_half2(__float2half(qs.x * df), __float2half(qs.y * df));
+#else
         y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+#endif
     }
 #else
     GGML_UNUSED_VARS(vx, y, k);
