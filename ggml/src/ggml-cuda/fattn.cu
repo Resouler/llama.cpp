@@ -764,13 +764,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // If there are no tensor cores available, use the generic tile kernel:
+   // If there are no tensor cores available (e.g. Pascal sm_61):
+   // Prefer the vector kernel for small batch sizes (decode / speculative verify) to avoid heavy tile overhead.
     if (can_use_vector_kernel) {
+        if (ggml_cuda_batch_invariant() && Q->ne[1] <= 8 && Q->ne[3] == 1) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
             if (Q->ne[1] == 1) {
-                if (!gqa_opt_applies) {
-                    return BEST_FATTN_KERNEL_VEC;
-                }
+                              return BEST_FATTN_KERNEL_VEC;
             }
         } else {
             if (Q->ne[1] <= 2) {
