@@ -299,7 +299,7 @@ static constexpr __host__ __device__ int ptq1_0_pt_rows_per_item(const int ncols
 }
 
 static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const int cc, const bool has_gate) {
-    if (ncols_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 860) {
+    if (ncols_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && (cc == 860 || cc == GGML_CUDA_CC_DP4A)) {
         return PTQ1_0_PT_ROWS_1;
     }
     // Fused gate/up benefits from two rows on sm_61; standalone projections use four.
@@ -900,11 +900,13 @@ static bool ggml_cuda_ptq1_0_ks_enabled() {
 static bool mul_mat_vec_ptq1_0_ks_switch(
         const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
         const int ncols_x, const int nrows_x, const int stride_row_x, cudaStream_t stream) {
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_HOPPER || cc >= GGML_CUDA_CC_BLACKWELL ||
+        const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_DP4A || cc >= GGML_CUDA_CC_BLACKWELL ||
         !ggml_cuda_ptq1_0_ks_enabled()) {
         return false;
     }
+
     if (nrows_x < 4096 || ncols_x % QK_PTQ1_0 != 0 || fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
         (uintptr_t) vx % 4 != 0 || (uintptr_t) fusion.gate % 4 != 0) {
         return false;
