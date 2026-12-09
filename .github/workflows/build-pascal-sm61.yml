@@ -29,6 +29,9 @@ jobs:
         run: |
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            -DGGML_AVX512=OFF `
             -DGGML_CUDA=ON `
             -DCMAKE_CUDA_ARCHITECTURES="61" `
             -DGGML_CUDA_FORCE_MMQ=ON `
