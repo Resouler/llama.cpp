@@ -10,6 +10,9 @@ jobs:
       - name: Checkout prism branch
         uses: actions/checkout@v4
 
+      - name: Setup Visual Studio Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Setup CUDA 12.8.0
         uses: Jimver/cuda-toolkit@v0.2.21
         with:
@@ -18,7 +21,8 @@ jobs:
 
       - name: Configure CMake for GTX 1070 Ti (sm_61)
         run: |
-          cmake -B build `
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
             -DGGML_CUDA=ON `
             -DCMAKE_CUDA_ARCHITECTURES="61" `
             -DGGML_CUDA_FORCE_MMQ=ON `
@@ -28,12 +32,12 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF
 
       - name: Compile llama-server
-        run: cmake --build build --config Release --target llama-server -j 4
+        run: cmake --build build --target llama-server -j 4
 
       - name: Upload compiled binaries
         uses: actions/upload-artifact@v4
         with:
           name: prism-llama-server-sm61-cuda12
           path: |
-            build/bin/Release/llama-server.exe
-            build/bin/Release/*.dll
+            build/bin/llama-server.exe
+            build/bin/*.dll
