@@ -32,6 +32,7 @@ jobs:
             -DGGML_CUDA=ON `
             -DCMAKE_CUDA_ARCHITECTURES="61" `
             -DGGML_CUDA_FORCE_MMQ=ON `
+            -DLLAMA_OPENSSL=OFF `
             -DBUILD_SHARED_LIBS=ON `
             -DLLAMA_BUILD_SERVER=ON `
             -DLLAMA_BUILD_TESTS=OFF `
