@@ -1,0 +1,39 @@
+name: Build Pascal sm_61 CUDA 12.8
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-sm61:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout prism branch
+        uses: actions/checkout@v4
+
+      - name: Setup CUDA 12.8.0
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.8.0'
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","curand","curand_dev"]'
+
+      - name: Configure CMake for GTX 1070 Ti (sm_61)
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DGGML_CUDA=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="61" `
+            -DGGML_CUDA_FORCE_MMQ=ON `
+            -DBUILD_SHARED_LIBS=ON `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF
+
+      - name: Compile llama-server
+        run: cmake --build build --config Release --target llama-server -j
+
+      - name: Upload compiled binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-llama-server-sm61-cuda12
+          path: |
+            build/bin/Release/llama-server.exe
+            build/bin/Release/*.dll
