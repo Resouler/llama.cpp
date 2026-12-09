@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-windows-sm61:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout prism branch
         uses: actions/checkout@v4
@@ -28,7 +28,7 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF
 
       - name: Compile llama-server
-        run: cmake --build build --config Release --target llama-server -j
+        run: cmake --build build --config Release --target llama-server -j 4
 
       - name: Upload compiled binaries
         uses: actions/upload-artifact@v4
