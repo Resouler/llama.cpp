@@ -10,8 +10,14 @@ jobs:
       - name: Checkout prism branch
         uses: actions/checkout@v4
 
-      - name: Setup Visual Studio Developer Environment
+      - name: Install VS 2022 C++ Build Tools (for CUDA 12.8 compatibility)
+        run: |
+          winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --silent --accept-package-agreements --accept-source-agreements --override "--wait --quiet --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+
+      - name: Setup Visual Studio 2022 Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          vsversion: '2022'
 
       - name: Setup CUDA 12.8.0
         uses: Jimver/cuda-toolkit@v0.2.21
@@ -25,7 +31,6 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DGGML_CUDA=ON `
             -DCMAKE_CUDA_ARCHITECTURES="61" `
-            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" `
             -DGGML_CUDA_FORCE_MMQ=ON `
             -DBUILD_SHARED_LIBS=ON `
             -DLLAMA_BUILD_SERVER=ON `
