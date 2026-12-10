@@ -88,6 +88,15 @@ static __device__ __forceinline__ uint32_t ptq1_0_trit_step(uint32_t & vlo, uint
     return __byte_perm(wlo, whi, 0x7531);
 }
 
+template <typename T>
+static __device__ __forceinline__ T ptq1_0_ldg(const T * ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __ldg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
 // Dot products of nrows PTQ1_0 blocks with the same block index of ncols
 // activation columns. bq[i] points at the weight block of row i, ycol[j] at
 // the PT column base of column j, kbx is the block index along K.
@@ -107,7 +116,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
     int4 dsraw[ncols];
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
-        dsraw[j] = *((const int4 *) ycol[j] + 8*nblk + kbx);
+        dsraw[j] = ptq1_0_ldg((const int4 *) ycol[j] + 8*nblk + kbx);
     }
 
     int   sumi[ncols][nrows];
@@ -143,7 +152,11 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
     for (int i = 0; i < nrows; ++i) {
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            const uint32_t packed = __ldg((const uint32_t *) bq[i]->qs + g);
+#else
             const uint32_t packed = get_int_b4(bq[i]->qs, g);
+#endif
             vlo[i][g] = __byte_perm(packed, 0, 0x4140);
             vhi[i][g] = __byte_perm(packed, 0, 0x4342);
         }
@@ -153,7 +166,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
         int4 u[ncols];
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
-            u[j] = *((const int4 *) ycol[j] + t*nblk + kbx);
+            u[j] = ptq1_0_ldg((const int4 *) ycol[j] + t*nblk + kbx);
         }
 #pragma unroll
         for (int i = 0; i < nrows; ++i) {
@@ -182,7 +195,11 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
     for (int i = 0; i < nrows; ++i) {
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            const uint32_t packed = __ldg((const uint32_t *) (bq[i]->qs + 16) + g);
+#else
             const uint32_t packed = get_int_b4(bq[i]->qs + 16, g);
+#endif
             vlo2[i][g] = __byte_perm(packed, 0, 0x4140);
             vhi2[i][g] = __byte_perm(packed, 0, 0x4342);
         }
@@ -193,7 +210,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
         if (t % 2 == 0) {
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
-                u2[j] = *((const int4 *) ycol[j] + (5 + t/2)*nblk + kbx);
+                u2[j] = ptq1_0_ldg((const int4 *) ycol[j] + (5 + t/2)*nblk + kbx);
             }
         }
 #pragma unroll
@@ -215,9 +232,17 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
 
     // qh: two bytes, four trits each, interleaved: element 120 + 2*t + h -> words 30, 31,
     // the upper half of plane 7 that u2 still holds
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    uint32_t qhd[nrows];
+#pragma unroll
+    for (int i = 0; i < nrows; ++i) {
+        qhd[i] = __ldg((const uint32_t *) bq[i]->qs + 6);
+        uint32_t v = __byte_perm(qhd[i], 0, 0x4140);
+#else
 #pragma unroll
     for (int i = 0; i < nrows; ++i) {
         uint32_t v = (uint32_t) bq[i]->qh[0] | ((uint32_t) bq[i]->qh[1] << 16);
+#endif
 #pragma unroll
         for (int t = 0; t < 4; t += 2) {
             const uint32_t w0 = v * 3;
@@ -233,6 +258,16 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
     }
     fold(3); // elements 96..127 done
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#pragma unroll
+    for (int i = 0; i < nrows; ++i) {
+        const float d = __half2float(__ushort_as_half((unsigned short) (qhd[i] >> 16)));
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            result[j][i] = __fmul_rn(d, acc[j][i]);
+        }
+    }
+#else
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
 #pragma unroll
@@ -240,6 +275,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
             result[j][i] = __fmul_rn((float) bq[i]->d, acc[j][i]);
         }
     }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -260,8 +296,13 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
 // ---------------------------------------------------------------------------
 
 // rows_per_cta: fill whole 128-thread iterations where possible, within the shared memory budget
-static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int ncols_dst, const int nrows_x, const int rows_per_item) {
-    int rmax = PTQ1_0_PT_SMEM_FLOATS / (ncols_dst * (blocks_per_row + 1));
+static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int ncols_dst, const int nrows_x,
+        const int rows_per_item, const bool has_gate) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int smem_floats = (has_gate && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A)
+        ? PTQ1_0_PT_SMEM_FLOATS / 2
+        : PTQ1_0_PT_SMEM_FLOATS;
+    int rmax = smem_floats / (ncols_dst * (blocks_per_row + 1));
     rmax = rmax < rows_per_item ? rows_per_item : (rmax > PTQ1_0_PT_MAX_ROWS ? PTQ1_0_PT_MAX_ROWS : rmax);
     rmax -= rmax % rows_per_item;
     int best = rows_per_item;
@@ -314,7 +355,7 @@ static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const in
 // Guard and launcher both call this so a shape that would exceed smpb falls back to the generic kernel.
 static __host__ size_t ptq1_0_pt_smem_bytes(const int blocks_per_row, const int ncols_dst, const int nrows_x,
         const int rows_per_item, const bool has_gate) {
-    const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item);
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item, has_gate);
     return (size_t) ncols_dst * rows_per_cta * (blocks_per_row + 1) * sizeof(float) * (has_gate ? 2 : 1);
 }
 
@@ -362,7 +403,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             int r = rg*ROWS + i;
-            r = r < n_rows_cta ? r : n_rows_cta - 1; // clamp the tail, that result is not written
+            r = r < n_rows_cta ? r : n_rows_cta - 1; // clamp the tail, that result is not stored
             bq[i] = (const block_ptq1_0 *) vx + (int64_t) (row0 + r)*stride_row_x + kbx;
         }
         float dots[ncols][ROWS];
@@ -540,7 +581,7 @@ static void mul_mat_vec_ptq1_0_pt_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     const bool has_gate   = fusion.gate != nullptr;
 
-    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, ROWS);
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, ROWS, has_gate);
     const uint3 bpr_fd = init_fastdiv_values((uint32_t) bpr);
     const uint3 rpc_fd = init_fastdiv_values((uint32_t) rows_per_cta);
     const dim3 block_nums((nrows_x + rows_per_cta - 1) / rows_per_cta, 1, 1);
@@ -683,6 +724,16 @@ static __device__ __forceinline__ void ptq1_0_ks_block_dot(
     for (int g = 0; g < 6; ++g) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610
+            uint32_t vlo = __byte_perm(w[i][g], 0, 0x4140);
+            uint32_t vhi = __byte_perm(w[i][g], 0, 0x4342);
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {
+                const uint32_t q = ptq1_0_trit_step(vlo, vhi);
+                const int e = g < 4 ? 16*t + 4*g : 80 + 8*t + 4*(g - 4);
+                sumi[i][e >> 5] = ggml_cuda_dp4a((int) q, ua[(e >> 5)*8 + ((e & 31) >> 2)], sumi[i][e >> 5]);
+            }
+#else
             uint32_t D[5];
             ptq1_0_ks_trits5(w[i][g], D);
 #pragma unroll
@@ -691,6 +742,7 @@ static __device__ __forceinline__ void ptq1_0_ks_block_dot(
                 const int e = g < 4 ? 16*t + 4*g : 80 + 8*t + 4*(g - 4);
                 sumi[i][e >> 5] = ggml_cuda_dp4a((int) D[t], ua[(e >> 5)*8 + ((e & 31) >> 2)], sumi[i][e >> 5]);
             }
+#endif
         }
     }
 #pragma unroll
@@ -768,7 +820,7 @@ static __global__ void mul_mat_vec_ptq1_0_ks(
                                           + kb % GGML_CUDA_PTQ1_Q8_GROUP_KB;
 #pragma unroll
         for (int k = 0; k < 36; ++k) {
-            ua[k] = yw[k * GGML_CUDA_PTQ1_Q8_GROUP_KB];
+            ua[k] = ptq1_0_ldg(yw + k * GGML_CUDA_PTQ1_Q8_GROUP_KB);
         }
 #pragma unroll
         for (int j = 0; j < RPT; j += ROWS) {
@@ -782,7 +834,7 @@ static __global__ void mul_mat_vec_ptq1_0_ks(
                                                              (int64_t) (row0 + r)*stride_row_x + kb);
 #pragma unroll
                     for (int k = 0; k < 7; ++k) {
-                        w[i*NM + m][k] = p[k];
+                        w[i*NM + m][k] = ptq1_0_ldg(p + k);
                     }
                 }
             }
@@ -922,7 +974,11 @@ static bool mul_mat_vec_ptq1_0_ks_switch(
         return true;
     }
     if (bpr > 128 && bpr <= 160 && !has_gate) {
-        mul_mat_vec_ptq1_0_ks_launch<1, 8, 2, 160, 6, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, false, stream);
+        if (cc == GGML_CUDA_CC_DP4A) {
+            mul_mat_vec_ptq1_0_ks_launch<1, 8, 2, 160, 4, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, false, stream);
+        } else {
+            mul_mat_vec_ptq1_0_ks_launch<1, 8, 2, 160, 6, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, false, stream);
+        }
         return true;
     }
     return false;
