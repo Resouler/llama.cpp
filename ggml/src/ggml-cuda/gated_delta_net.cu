@@ -46,6 +46,15 @@ static __global__ void gdn_activate_raw_gates(const float * g, const float * bet
     }
 }
 
+template <typename T>
+static __device__ __forceinline__ T gdn_ldg(const T * ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __ldg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
 // RAW: beta and g arrive pre-activation (ggml_gated_delta_net_set_raw_gates); the kernel applies
 // sigmoid(beta) and raw_a[h] * softplus(g + raw_dt_bias[h]) with the unary kernels' formulas.
 // G_PRECOMPUTED: g already holds exp(g) (GB10 long-prompt path); only used with RAW == false.
@@ -103,7 +112,7 @@ gated_delta_net_cuda(const float * q,
     // input state holds s0 only: [S_v, S_v, H, n_seqs] — seq stride is D = H * S_v * S_v.
     // output state layout (per-slot D * n_seqs) — same per-(seq,head) offset as before.
     // fused gather: read this sequence's live state straight out of the cache row s_ids[sequence]
-    const int64_t state_in_offset      = (s_ids ? (int64_t) s_ids[sequence] * s_row_stride : sequence * H * S_v * S_v)
+    const int64_t state_in_offset      = (s_ids ? (int64_t) gdn_ldg(s_ids + sequence) * s_row_stride : sequence * H * S_v * S_v)
                                          + h_idx * S_v * S_v;
     const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
     state += state_out_offset;
@@ -121,9 +130,18 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i = r * warp_size + lane;
-            s_shard[c][r] = curr_state[(col + c) * S_v + i];
+            s_shard[c][r] = gdn_ldg(curr_state + (col + c) * S_v + i);
         }
     }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    float raw_dt_bias_h = 0.0f;
+    float raw_a_h       = 0.0f;
+    if constexpr (RAW) {
+        raw_dt_bias_h = __ldg(raw_dt_bias + h_idx);
+        raw_a_h       = __ldg(raw_a + h_idx);
+    }
+#endif
 
     for (int t = 0; t < n_tokens; t++) {
         const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
@@ -134,7 +152,7 @@ gated_delta_net_cuda(const float * q,
         const float * beta_t = beta + gb_offset;
         const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
 
-        float beta_val = *beta_t;
+        float beta_val = gdn_ldg(beta_t);
         if constexpr (RAW) {
             beta_val = 1.0f / (1.0f + expf(-beta_val));
         }
@@ -145,16 +163,21 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i = r * warp_size + lane;
-            k_reg[r] = k_t[i];
-            q_reg[r] = q_t[i];
+            k_reg[r] = gdn_ldg(k_t + i);
+            q_reg[r] = gdn_ldg(q_t + i);
         }
 
         if constexpr (!KDA) {
             static_assert(!(RAW && G_PRECOMPUTED), "exp(g) precompute is only defined for activated gates");
-            float g0 = *g_t;
+            float g0 = gdn_ldg(g_t);
             if constexpr (RAW) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                const float x = g0 + raw_dt_bias_h;
+                g0 = raw_a_h * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
+#else
                 const float x = g0 + raw_dt_bias[h_idx];
                 g0 = raw_a[h_idx] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
+#endif
             }
             const float g_val = G_PRECOMPUTED ? g0 : expf(g0);
 
@@ -168,7 +191,7 @@ gated_delta_net_cuda(const float * q,
                 }
                 float kv_col = warp_reduce_sum<warp_size>(kv_shard);
 
-                float delta_col = (v_t[col + c] - g_val * kv_col) * beta_val;
+                float delta_col = (gdn_ldg(v_t + col + c) - g_val * kv_col) * beta_val;
 
                 float attn_partial = 0.0f;
 #pragma unroll
@@ -189,13 +212,13 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * warp_size + lane;
-                kv_shard += expf(g_t[i]) * s_shard[0][r] * k_reg[r];
+                kv_shard += expf(gdn_ldg(g_t + i)) * s_shard[0][r] * k_reg[r];
             }
 
             float kv_col = warp_reduce_sum<warp_size>(kv_shard);
 
             // delta[col] = (v[col] - kv[col]) * beta
-            float delta_col = (v_t[col] - kv_col) * beta_val;
+            float delta_col = (gdn_ldg(v_t + col) - kv_col) * beta_val;
 
             // fused: S[i][col] = g[i] * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
@@ -203,7 +226,7 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * warp_size + lane;
-                s_shard[0][r]  = expf(g_t[i]) * s_shard[0][r] + k_reg[r] * delta_col;
+                s_shard[0][r]  = expf(gdn_ldg(g_t + i)) * s_shard[0][r] + k_reg[r] * delta_col;
                 attn_partial += s_shard[0][r] * q_reg[r];
             }
 
