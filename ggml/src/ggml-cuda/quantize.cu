@@ -68,7 +68,7 @@ static __device__ __forceinline__ float nvfp4_native_scale_error(
 template <ggml_cuda_q8_1_layout layout>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
-        const float * x_ptr, void * vy_ptr,
+        const float * GGML_CUDA_RESTRICT x_ptr, void * GGML_CUDA_RESTRICT vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
     ggml_cuda_pdl_lc();
@@ -97,22 +97,26 @@ static __global__ void quantize_q8_1(
     const int64_t iqs = i_cont % QK8_1; // quant index
 
     ggml_cuda_pdl_sync();
-    const float xi = i0 < ne00 ? x[i03*s03 + i02*s02 + i01*s01 + i00] : 0.0f;
+    const float xi = i0 < ne00 ? __ldg(&x[i03*s03 + i02*s02 + i01*s01 + i00]) : 0.0f;
     float amax = fabsf(xi);
-    float sum = xi;
 
     amax = warp_reduce_max<QK8_1>(amax);
-    sum  = warp_reduce_sum<QK8_1>(sum);
+    float sum = 0.0f;
+    if constexpr (layout == GGML_CUDA_Q8_1_AOS) {
+        sum = warp_reduce_sum<QK8_1>(xi);
+    }
 
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
     if constexpr (layout == GGML_CUDA_Q8_1_PT) {
+        const uint64_t u_ne0 = (uint64_t) ne0;
+        const uint64_t u_i0  = (uint64_t) i0;
         const int64_t row_cont = (i3*ne2.z + i2) * ne1 + i1;
-        char * ycol = (char *) vy + row_cont * (ne0 * 9 / 8); // same row stride as block_q8_1
-        const int64_t nblk = ne0 / QK_PTQ1_0;
-        const int64_t kb   = i0 / QK_PTQ1_0;
-        const int     e    = i0 % QK_PTQ1_0;
+        char * ycol = (char *) vy + (uint64_t) row_cont * (u_ne0 * 9 / 8); // same row stride as block_q8_1
+        const uint64_t nblk = u_ne0 / QK_PTQ1_0;
+        const uint64_t kb   = u_i0 / QK_PTQ1_0;
+        const int      e    = (int) (u_i0 % QK_PTQ1_0);
         ycol[((e / 16)*nblk + kb) * 16 + (e % 16)] = q;
 
         int isum = q;
@@ -202,7 +206,7 @@ static __global__ void quantize_q8_1(
 template <int N, int NT, ggml_cuda_q8_1_layout layout, typename T, bool has_signs>
 __launch_bounds__(NT, 1)
 static __global__ void fwht_quantize_q8_1(
-        const T * x_ptr, const float * signs, void * vy_ptr,
+        const T * GGML_CUDA_RESTRICT x_ptr, const float * GGML_CUDA_RESTRICT signs, void * GGML_CUDA_RESTRICT vy_ptr,
         const int64_t ne00, const int64_t ne0, const uint32_t ne1, const uint3 ne2, const float scale) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int NE        = N / NT;
@@ -227,13 +231,13 @@ static __global__ void fwht_quantize_q8_1(
     float reg[NE];
     ggml_cuda_pdl_sync();
     if (base < ne00) {
-        const T *     src       = x_ptr + row * ne00 + base;
-        const float * signs_row = has_signs ? signs + base : nullptr; // (r % n_blk) * N with r = row*n_blk + blk
+        const T *     GGML_CUDA_RESTRICT src       = x_ptr + row * ne00 + base;
+        const float * GGML_CUDA_RESTRICT signs_row = has_signs ? signs + base : nullptr; // (r % n_blk) * N with r = row*n_blk + blk
 #pragma unroll
         for (int i = 0; i < NE; ++i) {
-            reg[i] = (float) src[i * NT + tid] * scale;
+            reg[i] = (float) __ldg(&src[i * NT + tid]) * scale;
             if (has_signs) {
-                reg[i] *= signs_row[i * NT + tid];
+                reg[i] *= __ldg(&signs_row[i * NT + tid]);
             }
         }
         ggml_cuda_fwht_block_butterfly<N, NT>(reg, s, tid, lane);
@@ -246,16 +250,20 @@ static __global__ void fwht_quantize_q8_1(
     }
 
     void * GGML_CUDA_RESTRICT vy = vy_ptr;
+    const uint64_t u_ne0 = (uint64_t) ne0;
 
 #pragma unroll
     for (int i = 0; i < NE; ++i) {
         const float xi = reg[i];
-        const int64_t i0 = base + i * NT + tid;   // element within the row (i0 % 32 == tid % 32)
+        const uint64_t i0 = (uint64_t) (base + i * NT + tid); // element within the row (i0 % 32 == tid % 32)
 
         float amax = fabsf(xi);
-        float sum  = xi;
         amax = warp_reduce_max<QK8_1>(amax);
-        sum  = warp_reduce_sum<QK8_1>(sum);
+
+        float sum = 0.0f;
+        if constexpr (layout == GGML_CUDA_Q8_1_AOS) {
+            sum = warp_reduce_sum<QK8_1>(xi);
+        }
 
         const float  d = amax / 127.0f;
         const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
@@ -263,10 +271,10 @@ static __global__ void fwht_quantize_q8_1(
         const int iqs = lane % QK8_1;
 
         if constexpr (layout == GGML_CUDA_Q8_1_PT) {
-            char * ycol = (char *) vy + row * (ne0 * 9 / 8);
-            const int64_t nblk = ne0 / QK_PTQ1_0;
-            const int64_t kb   = i0 / QK_PTQ1_0;
-            const int     e    = i0 % QK_PTQ1_0;
+            char * ycol = (char *) vy + (uint64_t) row * (u_ne0 * 9 / 8);
+            const uint64_t nblk = u_ne0 / QK_PTQ1_0;
+            const uint64_t kb   = i0 / QK_PTQ1_0;
+            const int      e    = (int) (i0 % QK_PTQ1_0);
             ycol[((e / 16)*nblk + kb) * 16 + (e % 16)] = q;
 
             int isum = q;
@@ -276,9 +284,9 @@ static __global__ void fwht_quantize_q8_1(
                 *ds = make_half2(__float2half(d), __short_as_half((short) isum));
             }
         } else if constexpr (layout == GGML_CUDA_Q8_1_PQ2) {
-            char * ycol = (char *) vy + row * (ne0 * 9 / 8);
-            const int64_t kb = i0 / QK8_1;
-            const int     e  = iqs;
+            char * ycol = (char *) vy + (uint64_t) row * (u_ne0 * 9 / 8);
+            const uint64_t kb = i0 / QK8_1;
+            const int      e  = iqs;
             ((int8_t *) ycol)[kb*QK8_1 + (e / 16)*16 + (e % 4)*4 + (e % 16)/4] = q;
 
             int isum = q;
@@ -289,9 +297,9 @@ static __global__ void fwht_quantize_q8_1(
         } else if constexpr (layout == GGML_CUDA_Q8_1_SOA_ISUM) {
             int isum = q;
             isum = warp_reduce_sum<QK8_1>(isum);
-            int32_t *     yw       = (int32_t *) vy;
-            const int64_t col_base = row * (ne0 / QK8_1) * (int64_t) (sizeof(block_q8_1) / 4);
-            const int     ib_col   = (int) (i0 / QK8_1);
+            int32_t *      yw       = (int32_t *) vy;
+            const uint64_t col_base = (uint64_t) row * (u_ne0 / QK8_1) * (uint64_t) (sizeof(block_q8_1) / 4);
+            const int      ib_col   = (int) (i0 / QK8_1);
             ((int8_t *) (yw + col_base + ggml_cuda_ptq1_q8_word(ib_col, iqs / 4)))[iqs % 4] = q;
             if (iqs == 0) {
                 const half2 ds = make_half2(__float2half(d), __short_as_half((short) isum));
@@ -299,7 +307,7 @@ static __global__ void fwht_quantize_q8_1(
             }
         } else {
             block_q8_1 * y = (block_q8_1 *) vy;
-            const int64_t ib = (row * ne0 + i0) / QK8_1;
+            const uint64_t ib = ((uint64_t) row * u_ne0 + i0) / QK8_1;
             y[ib].qs[iqs] = q;
             if (iqs == 0) {
                 y[ib].ds = make_half2(d, sum);
