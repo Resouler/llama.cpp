@@ -1597,13 +1597,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
     constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr                   = get_vdr_mmvq(type);
     const int     blocks_per_row_x      = ncols_x / qk;
-    const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
-        bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
+        const int  blocks_per_iter = vdr * nwarps * warp_size / qi;
+        bool       use    = nwarps > 1 && blocks_per_iter > 0 && blocks_per_row_x < blocks_per_iter;
         // on CDNA the small_k geometry (rows_per_block = nwarps) is several times slower than the default split-K geometry for these types, and with wave64 it triggers for every K < 4096 projection
         if (GGML_CUDA_CC_IS_CDNA(cc) && (type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PQ2_0)) {
             use = false;
@@ -1655,7 +1655,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
             return false;
         }
 
-        const int blocks_per_iter = calc_nwarps(type, 1, table_id) * blocks_per_iter_1warp;
+        const int blocks_per_iter = vdr * calc_nwarps(type, 1, table_id) * warp_size / qi;
+        if (blocks_per_iter == 0) {
+            return false;
+        }
         const int iters           = (blocks_per_row_x + blocks_per_iter - 1) /  blocks_per_iter;
         const int iters_wide      = (blocks_per_row_x + blocks_per_iter * 2 - 1) / (blocks_per_iter * 2);
 
@@ -1677,8 +1680,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         static const bool ext = !getenv("GGML_CUDA_MMVQ_TALL_EXT") || atoi(getenv("GGML_CUDA_MMVQ_TALL_EXT")) != 0;
         // The extended types are left on the default geometry when a gate matrix is fused (gate+up pair): there 8 rows per CTA ran slower.
         const bool ext_ok = ext && mmvq_tall_ext_type(type) && fusion.gate == nullptr;
-        return (type == GGML_TYPE_PQ2_0 || ext_ok) && table_id == MMVQ_PARAMETERS_GENERIC && GGML_CUDA_CC_IS_NVIDIA(cc) &&
-               cc >= GGML_CUDA_CC_HOPPER && cc < GGML_CUDA_CC_BLACKWELL && !has_ids && !y_soa && nrows_x >= 4096 &&
+        const bool arch_ok = (cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA) || (cc >= GGML_CUDA_CC_HOPPER && cc < GGML_CUDA_CC_BLACKWELL);
+        return (type == GGML_TYPE_PQ2_0 || ext_ok) && table_id == MMVQ_PARAMETERS_GENERIC && GGML_CUDA_CC_IS_NVIDIA(cc) && arch_ok && !has_ids && !y_soa && nrows_x >= 4096 &&
                nrows_x % MMVQ_TALL_ROWS_PER_BLOCK == 0; // whole CTAs: rows past the end would be read, not only skipped
     };
 
