@@ -17,7 +17,7 @@ __device__ __forceinline__ float fwht_load<half>(const half value) {
 template <int N, typename T, bool has_signs>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
 __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale,
-                          const float * signs, const int n_blk) {
+                          const float * GGML_CUDA_RESTRICT signs, const int n_blk) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
@@ -34,12 +34,12 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
     const int lane = threadIdx.x;
 
     ggml_cuda_pdl_sync();
-    const float * signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
+    const float * GGML_CUDA_RESTRICT signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
         reg[i] = fwht_load(src[i * warp_size + lane]) * scale;
         if (has_signs) {
-            reg[i] *= signs_row[i * warp_size + lane];
+            reg[i] *= __ldg(&signs_row[i * warp_size + lane]);
         }
     }
 
@@ -87,7 +87,7 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
 template <int N, typename T, bool has_signs>
 __launch_bounds__(FWHT_SMEM_THREADS, 1)
 __global__ void fwht_cuda_smem(const T * src, float * dst, const int64_t n_rows, const float scale,
-                               const float * signs, const int n_blk) {
+                               const float * GGML_CUDA_RESTRICT signs, const int n_blk) {
     __shared__ float s[N];
 
     const int64_t r = blockIdx.x;
@@ -98,13 +98,13 @@ __global__ void fwht_cuda_smem(const T * src, float * dst, const int64_t n_rows,
     src += r * N;
     dst += r * N;
 
-    const float * signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
+    const float * GGML_CUDA_RESTRICT signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
 
     ggml_cuda_pdl_sync();
     for (int i = threadIdx.x; i < N; i += FWHT_SMEM_THREADS) {
         float v = fwht_load(src[i]) * scale;
         if (has_signs) {
-            v *= signs_row[i];
+            v *= __ldg(&signs_row[i]);
         }
         s[i] = v;
     }
@@ -138,7 +138,7 @@ __global__ void fwht_cuda_smem(const T * src, float * dst, const int64_t n_rows,
 template <int N, int NT, typename T, bool has_signs>
 __launch_bounds__(NT, 1)
 __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows, const float scale,
-                                const float * signs, const int n_blk) {
+                                const float * GGML_CUDA_RESTRICT signs, const int n_blk) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int NE        = N / NT;
     static_assert(NE >= 1 && N % NT == 0 && NT % warp_size == 0, "bad FWHT block shape");
@@ -157,14 +157,14 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     const int lane = tid % warp_size;
 
     ggml_cuda_pdl_sync();
-    const float * signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
+    const float * GGML_CUDA_RESTRICT signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
 
     float reg[NE];
 #pragma unroll
     for (int i = 0; i < NE; ++i) {
         reg[i] = fwht_load(src[i * NT + tid]) * scale;
         if (has_signs) {
-            reg[i] *= signs_row[i * NT + tid];
+            reg[i] *= __ldg(&signs_row[i * NT + tid]);
         }
     }
 
@@ -336,9 +336,9 @@ static_assert(sizeof(fwht_q8_1_mmq_d4) == 144, "block_q8_1_mmq size");
 // quantization group is one warp at one i (N, NT and r*N are multiples of 32), so the group's amax is a warp max.
 template <int N, int NT, typename T, bool has_signs, bool glu = false>
 __launch_bounds__(NT, 1)
-__global__ void fwht_quantize_mmq_d4_block(const T * src, fwht_q8_1_mmq_d4 * y, const int64_t n_rows, const float scale,
-                                           const float * signs, const int n_blk, const int64_t K, const int64_t ncols,
-                                           const float * glu_up = nullptr) {
+__global__ void fwht_quantize_mmq_d4_block(const T * GGML_CUDA_RESTRICT src, fwht_q8_1_mmq_d4 * GGML_CUDA_RESTRICT y, const int64_t n_rows, const float scale,
+                                           const float * GGML_CUDA_RESTRICT signs, const int n_blk, const int64_t K, const int64_t ncols,
+                                           const float * GGML_CUDA_RESTRICT glu_up = nullptr) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int NE        = N / NT;
     static_assert(NE >= 1 && N % NT == 0 && NT % warp_size == 0, "bad FWHT block shape");
@@ -360,20 +360,20 @@ __global__ void fwht_quantize_mmq_d4_block(const T * src, fwht_q8_1_mmq_d4 * y, 
 
     ggml_cuda_pdl_lc(); // as unary_gated_op_kernel: the next launch may start its prologue (it waits in pdl_sync)
     ggml_cuda_pdl_sync();
-    const float * signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
+    const float * GGML_CUDA_RESTRICT signs_row = has_signs ? signs + (r % n_blk) * N : nullptr;
 
     float reg[NE];
 #pragma unroll
     for (int i = 0; i < NE; ++i) {
         if (glu) {
             // the GLU value as unary_gated_op_kernel<op_silu, float> stores it
-            const float v = ggml_cuda_op_silu_single(fwht_load(src[i * NT + tid])) * glu_up[i * NT + tid];
+            const float v = ggml_cuda_op_silu_single(fwht_load(__ldg(&src[i * NT + tid]))) * __ldg(&glu_up[i * NT + tid]);
             reg[i] = v * scale;
         } else {
-            reg[i] = fwht_load(src[i * NT + tid]) * scale;
+            reg[i] = fwht_load(__ldg(&src[i * NT + tid])) * scale;
         }
         if (has_signs) {
-            reg[i] *= signs_row[i * NT + tid];
+            reg[i] *= __ldg(&signs_row[i * NT + tid]);
         }
     }
 
