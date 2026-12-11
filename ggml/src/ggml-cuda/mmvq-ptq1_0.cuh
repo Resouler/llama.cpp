@@ -684,6 +684,174 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
     return true;
 }
 
+// Multi-matrix PTQ1_0 mat-vec sharing a single quantized activation buffer (e.g., Q+K+V or Q+K+V+Z).
+// Each CTA processes rows of one matrix, preserving standalone SMEM (<= 16 KiB) and register usage.
+#define PTQ1_0_PT_MAX_MATS 4
+
+struct ptq1_0_pt_multi_args {
+    const void * vx[PTQ1_0_PT_MAX_MATS];
+    float      * dst[PTQ1_0_PT_MAX_MATS];
+    int          nrows_x[PTQ1_0_PT_MAX_MATS];
+    int          stride_row_x[PTQ1_0_PT_MAX_MATS];
+    int          stride_col_dst[PTQ1_0_PT_MAX_MATS];
+    int          block_end[PTQ1_0_PT_MAX_MATS];
+    int          n_mats;
+};
+
+template <int ncols, int ROWS>
+__launch_bounds__(PTQ1_0_PT_THREADS, (ncols <= 2 ? 4 : (ncols <= 4 ? PTQ1_0_PT_MINB_34 : 2)))
+static __global__ void mul_mat_vec_ptq1_0_pt_multi(
+        const ptq1_0_pt_multi_args args, const void * vy_,
+        const int ncols_x, const int stride_col_y,
+        const int rows_per_cta, const uint3 bpr_fd, const uint3 rpc_fd, const bool invariant) {
+    int mat_idx = 0;
+#pragma unroll
+    for (int m = 0; m < PTQ1_0_PT_MAX_MATS - 1; ++m) {
+        if (m < args.n_mats - 1 && (int) blockIdx.x >= args.block_end[m]) {
+            mat_idx = m + 1;
+        }
+    }
+    const int prev_end = mat_idx > 0 ? args.block_end[mat_idx - 1] : 0;
+    const int local_bx = (int) blockIdx.x - prev_end;
+
+    const void * GGML_CUDA_RESTRICT vx  = args.vx[mat_idx];
+    const void * GGML_CUDA_RESTRICT vy  = vy_;
+    float      * GGML_CUDA_RESTRICT dst = args.dst[mat_idx];
+    const int nrows_x        = args.nrows_x[mat_idx];
+    const int stride_row_x   = args.stride_row_x[mat_idx];
+    const int stride_col_dst = args.stride_col_dst[mat_idx];
+
+    ggml_cuda_pdl_sync();
+    extern __shared__ float partials[];
+    const int bpr  = ncols_x / QK_PTQ1_0;
+    const int bprp = bpr + 1;
+
+    const int nblk = ptq1_0_pt_nblk(ncols_x);
+    const int row0 = rows_per_cta * local_bx;
+    const int tid  = threadIdx.x;
+    const int n_rows_cta = min(rows_per_cta, nrows_x - row0);
+
+    const char * ycol[ncols];
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        ycol[j] = (const char *) ((const block_q8_1 *) vy + j * stride_col_y);
+    }
+
+    const int n_items = (rows_per_cta / ROWS) * bpr;
+    for (int idx = tid; idx < n_items; idx += PTQ1_0_PT_THREADS) {
+        const int rg  = fastdiv((uint32_t) idx, bpr_fd);
+        const int kbx = idx - rg * bpr;
+
+        const block_ptq1_0 * bq[ROWS];
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            int r = rg * ROWS + i;
+            r = r < n_rows_cta ? r : n_rows_cta - 1;
+            bq[i] = (const block_ptq1_0 *) vx + (int64_t) (row0 + r) * stride_row_x + kbx;
+        }
+        float dots[ncols][ROWS];
+        ptq1_0_pt_block_dot<ncols, ROWS>(bq, ycol, kbx, nblk, dots);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                partials[(j * rows_per_cta + rg * ROWS + i) * bprp + kbx] = dots[j][i];
+            }
+        }
+    }
+
+    __syncthreads();
+
+    if (invariant) {
+        const int warp = tid / WARP_SIZE;
+        const int lane = tid % WARP_SIZE;
+        for (int w = warp; w < rows_per_cta * ncols; w += PTQ1_0_PT_THREADS / WARP_SIZE) {
+            const int j   = w / rows_per_cta;
+            const int r   = w - j * rows_per_cta;
+            const int row = row0 + r;
+
+            float sum = 0.0f;
+            for (int kbx = lane; kbx < bpr; kbx += WARP_SIZE) {
+                sum += partials[(j * rows_per_cta + r) * bprp + kbx];
+            }
+            sum = warp_reduce_sum<WARP_SIZE>(sum);
+            if (lane == 0 && row < nrows_x) {
+                dst[j * stride_col_dst + row] = sum;
+            }
+        }
+        return;
+    }
+
+    for (int p = tid; p < rows_per_cta * ncols; p += PTQ1_0_PT_THREADS) {
+        const int j   = fastdiv((uint32_t) p, rpc_fd);
+        const int r   = p - j * rows_per_cta;
+        const int row = row0 + r;
+        const float * src = partials + (j * rows_per_cta + r) * bprp;
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int kbx = 0;
+        for (; kbx + 4 <= bpr; kbx += 4) {
+            s0 += src[kbx + 0]; s1 += src[kbx + 1]; s2 += src[kbx + 2]; s3 += src[kbx + 3];
+        }
+        for (; kbx < bpr; ++kbx) {
+            s0 += src[kbx];
+        }
+        if (row < nrows_x) {
+            dst[j * stride_col_dst + row] = (s0 + s1) + (s2 + s3);
+        }
+    }
+}
+
+template <int ncols, int ROWS = ptq1_0_pt_rows_per_item(ncols)>
+static void mul_mat_vec_ptq1_0_pt_multi_launch(
+        ptq1_0_pt_multi_args args, const void * vy, const int ncols_x, const int stride_col_y, cudaStream_t stream) {
+    const int bpr = ncols_x / QK_PTQ1_0;
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, args.nrows_x[0], ROWS, false);
+    int total_blocks = 0;
+    for (int m = 0; m < args.n_mats; ++m) {
+        total_blocks += (args.nrows_x[m] + rows_per_cta - 1) / rows_per_cta;
+        args.block_end[m] = total_blocks;
+    }
+    const uint3 bpr_fd = init_fastdiv_values((uint32_t) bpr);
+    const uint3 rpc_fd = init_fastdiv_values((uint32_t) rows_per_cta);
+    const dim3 block_nums(total_blocks, 1, 1);
+    const dim3 block_dims(PTQ1_0_PT_THREADS, 1, 1);
+    const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, args.nrows_x[0], ROWS, false);
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, smem, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_pt_multi<ncols, ROWS>, lp,
+        args, vy, ncols_x, stride_col_y, rows_per_cta, bpr_fd, rpc_fd, ggml_cuda_batch_invariant());
+}
+
+static bool mul_mat_vec_ptq1_0_pt_multi_switch(
+        const ptq1_0_pt_multi_args & args, const void * vy,
+        const int ncols_x, const int ncols_dst, const int stride_col_y, cudaStream_t stream) {
+    if (!ptq1_0_pt_enabled() || ncols_x % QK_PTQ1_0 != 0 ||
+        ncols_dst < 1 || ncols_dst > 4 || args.n_mats < 2 || args.n_mats > PTQ1_0_PT_MAX_MATS) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc, false);
+    const size_t smem = ptq1_0_pt_smem_bytes(ncols_x / QK_PTQ1_0, ncols_dst, args.nrows_x[0], rows_per_item, false);
+    if (smem > ggml_cuda_info().devices[device].smpb) {
+        return false;
+    }
+    switch (ncols_dst) {
+        case 1:
+            if (rows_per_item == PTQ1_0_PT_ROWS_1) {
+                mul_mat_vec_ptq1_0_pt_multi_launch<1, PTQ1_0_PT_ROWS_1>(args, vy, ncols_x, stride_col_y, stream);
+            } else {
+                mul_mat_vec_ptq1_0_pt_multi_launch<1, 4>(args, vy, ncols_x, stride_col_y, stream);
+            }
+            break;
+        case 2: mul_mat_vec_ptq1_0_pt_multi_launch<2>(args, vy, ncols_x, stride_col_y, stream); break;
+        case 3: mul_mat_vec_ptq1_0_pt_multi_launch<3>(args, vy, ncols_x, stride_col_y, stream); break;
+        case 4: mul_mat_vec_ptq1_0_pt_multi_launch<4>(args, vy, ncols_x, stride_col_y, stream); break;
+        default: return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // One-column PTQ1_0 mat-vec on the warp-transposed exact-isum (SoA) activation layout, Hopper.
 //
