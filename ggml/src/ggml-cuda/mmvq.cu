@@ -1025,7 +1025,7 @@ static __global__ void mul_mat_vec_q(
             }
 #endif
 
-#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if constexpr (type == GGML_TYPE_PTQ1_0) {
                 const int kbx_prefetch = kbx + blocks_per_iter;
                 if (kbx_prefetch < blocks_per_row_x && tid % (qi / vdr) == 0) {
