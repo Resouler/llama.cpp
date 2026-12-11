@@ -7074,7 +7074,53 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n;
         }
     }
-
+    // Parallel PTQ1_0 projections sharing src1 (e.g., Q+K+V or Q+K+V+Z): quantize src1 once and launch one _pt grid.
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_PTQ1_0 &&
+            node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+            node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+            node->ne[2] == 1 && node->ne[3] == 1 &&
+            ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const ggml_tensor * src1 = node->src[1];
+        if (ggml_cuda_should_use_mmvq(GGML_TYPE_PTQ1_0, cc, src1->ne[1])) {
+            int m_max = 1;
+            while (m_max < 4 && i + m_max < cgraph->n_nodes) {
+                const ggml_tensor * nxt = cgraph->nodes[i + m_max];
+                if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1 ||
+                        nxt->src[0]->type != GGML_TYPE_PTQ1_0 || nxt->type != GGML_TYPE_F32 ||
+                        nxt->src[0]->ne[2] != 1 || nxt->src[0]->ne[3] != 1 ||
+                        nxt->ne[2] != 1 || nxt->ne[3] != 1 ||
+                        ggml_get_op_params_i32(nxt, 1) != GGML_HINT_NONE) {
+                    break;
+                }
+                ++m_max;
+            }
+            for (int m = m_max; m >= 2; --m) {
+                if (m == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+                    continue; // preserve Gate+Up+GLU fusion
+                }
+                const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                const int outs[4] = { i, i + 1, i + 2, i + 3 };
+                if (ggml_can_fuse_subgraph(cgraph, i, m, ops, outs, m) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, m, outs, m)) {
+                    const ggml_tensor * src0s[4];
+                    ggml_tensor * dsts[4];
+                    bool weights_ok = true;
+                    for (int k = 0; k < m; ++k) {
+                        dsts[k] = cgraph->nodes[i + k];
+                        src0s[k] = dsts[k]->src[0];
+                        if (ggml_backend_buffer_get_usage(src0s[k]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                                ggml_nbytes(src0s[k]) != ggml_backend_buffer_get_alloc_size(src0s[k]->buffer, src0s[k])) {
+                            weights_ok = false;
+                        }
+                    }
+                    if (weights_ok && ggml_cuda_mul_mat_vec_ptq1_0_multi(*cuda_ctx, m, src0s, src1, dsts)) {
+                        return m - 1;
+                    }
+                }
+            }
+        }
+    }
     return 0;
 }
 
