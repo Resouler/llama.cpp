@@ -343,8 +343,8 @@ static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const in
     if (ncols_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && (cc == 860 || cc == GGML_CUDA_CC_DP4A)) {
         return PTQ1_0_PT_ROWS_1;
     }
-    // Fused gate/up benefits from two rows on sm_61; standalone projections use four.
-    if (has_gate && ncols_dst == 2 && cc == GGML_CUDA_CC_DP4A) {
+    // Fused gate/up benefits from two rows on sm_61 (and keeps ncols=4 <= 16 KiB SMEM); standalone projections use four.
+    if (has_gate && ncols_dst >= 2 && ncols_dst <= 4 && cc == GGML_CUDA_CC_DP4A) {
         return 2;
     }
     return ptq1_0_pt_rows_per_item(ncols_dst);
@@ -658,8 +658,23 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
                         vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
             }
             break;
-        case 3: mul_mat_vec_ptq1_0_pt_launch<3>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
-        case 4: mul_mat_vec_ptq1_0_pt_launch<4>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+
+        case 3:
+           if (rows_per_item == 2) {
+                mul_mat_vec_ptq1_0_pt_launch<3, 2>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else {
+                mul_mat_vec_ptq1_0_pt_launch<3>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            }
+            break;
+        case 4:
+            if (rows_per_item == 2) {
+                mul_mat_vec_ptq1_0_pt_launch<4, 2>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else {
+                mul_mat_vec_ptq1_0_pt_launch<4>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            }
+            break;
+
+
         case 5: mul_mat_vec_ptq1_0_pt_launch<5>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 6: mul_mat_vec_ptq1_0_pt_launch<6>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 7: mul_mat_vec_ptq1_0_pt_launch<7>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
