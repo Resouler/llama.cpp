@@ -2168,3 +2168,53 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
+
+bool ggml_cuda_mul_mat_vec_ptq1_0_multi(
+        ggml_backend_cuda_context & ctx, const int n_mats,
+        const ggml_tensor * const * src0, const ggml_tensor * src1, ggml_tensor * const * dst) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, n_mats, src0, src1, dst);
+    return false;
+#else
+    if (n_mats < 2 || n_mats > PTQ1_0_PT_MAX_MATS || src1->type != GGML_TYPE_F32 ||
+        src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const int64_t ncols_dst = src1->ne[1];
+    const ggml_cuda_q8_1_layout y_layout = ggml_cuda_q8_1_layout_host(GGML_TYPE_PTQ1_0, (int) ncols_dst, false, true);
+    if (y_layout == GGML_CUDA_Q8_1_SOA_ISUM || y_layout == GGML_CUDA_Q8_1_Q1B) {
+        return false;
+    }
+
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const int64_t s11 = ne10_padded / QK8_1;
+    const size_t ts_src0 = ggml_type_size(GGML_TYPE_PTQ1_0);
+    const size_t ts_src1 = ggml_type_size(GGML_TYPE_F32);
+    const size_t ts_dst  = ggml_type_size(GGML_TYPE_F32);
+
+    ptq1_0_pt_multi_args args{};
+    args.n_mats = n_mats;
+    for (int m = 0; m < n_mats; ++m) {
+        args.vx[m]             = src0[m]->data;
+        args.dst[m]            = (float *) dst[m]->data;
+        args.nrows_x[m]        = (int) src0[m]->ne[1];
+        args.stride_row_x[m]   = (int) (src0[m]->nb[1] / ts_src0);
+        args.stride_col_dst[m] = (int) (dst[m]->nb[1] / ts_dst);
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const ggml_cuda_fwht_q8 * pre_q8 = ctx.fwht_q8().find(src1);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    const char * src1_q8_1_d = nullptr;
+    if (pre_q8) {
+        GGML_ASSERT(pre_q8->layout == y_layout && pre_q8->ne0 == ne10_padded && pre_q8->ncols == ncols_dst);
+        src1_q8_1_d = (const char *) pre_q8->data;
+    } else {
+        src1_q8_1_d = src1_q8_1.alloc(ncols_dst * ne10_padded * sizeof(block_q8_1) / QK8_1);
+        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, src1_q8_1.get(), y_layout, ne10,
+            src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1, ne10_padded, ncols_dst, 1, 1, stream);
+    }
+    return mul_mat_vec_ptq1_0_pt_multi_switch(args, src1_q8_1_d, (int) ne10, (int) ncols_dst, (int) s11, stream);
+#endif
+}
