@@ -10,10 +10,14 @@ jobs:
       - name: Checkout prism branch
         uses: actions/checkout@v4
 
+      - name: Install VS 2022 C++ Build Tools (for CUDA 12.8 compatibility)
+        run: |
+          winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --silent --accept-package-agreements --accept-source-agreements --override "--wait --quiet --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+
       - name: Setup Visual Studio Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          toolset: 14.42
+          vsversion: '2022'
 
       - name: Setup CUDA 12.8.0
         uses: Jimver/cuda-toolkit@v0.2.21
