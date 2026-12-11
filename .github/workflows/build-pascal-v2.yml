@@ -1,0 +1,63 @@
+name: Build Pascal sm_61 CUDA 12.8 (Cached v2)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-sm61-v2:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout prism branch
+        uses: actions/checkout@v4
+
+      - name: Setup Visual Studio Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          toolset: 14.42
+
+      - name: Setup CUDA 12.8.0
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.8.0'
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","curand","curand_dev"]'
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.6
+
+      - name: Configure CMake for GTX 1070 Ti (sm_61)
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            -DGGML_AVX512=OFF `
+            -DGGML_CUDA=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="61" `
+            -DCMAKE_CUDA_FLAGS="--ptxas-options=-v" `
+            -DGGML_CUDA_FORCE_MMQ=ON `
+            -DLLAMA_OPENSSL=OFF `
+            -DBUILD_SHARED_LIBS=ON `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF
+
+      - name: Compile llama-server
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          cmake --build build --target llama-server --parallel | Tee-Object -FilePath build.log
+          sccache --show-stats
+          Select-String -Path build.log -Pattern "ptxas info|mul_mat_vec_ptq1_0" -Context 0,1
+
+      - name: Upload compiled binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-llama-server-sm61-cuda12-v2
+          path: |
+            build/bin/llama-server.exe
+            build/bin/*.dll
