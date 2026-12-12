@@ -1156,11 +1156,174 @@ static bool mul_mat_vec_ptq1_0_ks_switch(
         }
         return true;
     }
-    if (bpr > 128 && bpr <= 160 && !has_gate) {
+if (bpr > 128 && bpr <= 160 && !has_gate) {
         if (cc == GGML_CUDA_CC_DP4A) {
             mul_mat_vec_ptq1_0_ks_launch<1, 8, 2, 160, 4, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, false, stream);
         } else {
             mul_mat_vec_ptq1_0_ks_launch<1, 8, 2, 160, 6, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, false, stream);
+        }
+        return true;
+    }
+    return false;
+}
+
+template <int G, int RPT, int ROWS, int LB, int MINB>
+__launch_bounds__(LB, MINB)
+static __global__ void mul_mat_vec_ptq1_0_ks_multi(
+        const ptq1_0_pt_multi_args args, const void * vy_,
+        const int ncols_x, const uint3 bpr_fd, const bool small_k_order) {
+    static_assert(RPT % ROWS == 0, "RPT must be a multiple of ROWS");
+    constexpr int R = G * RPT;
+
+    int mat_idx = 0;
+#pragma unroll
+    for (int m = 0; m < PTQ1_0_PT_MAX_MATS - 1; ++m) {
+        if (m < args.n_mats - 1 && (int) blockIdx.x >= args.block_end[m]) {
+            mat_idx = m + 1;
+        }
+    }
+    const int prev_end = mat_idx > 0 ? args.block_end[mat_idx - 1] : 0;
+    const int local_bx = (int) blockIdx.x - prev_end;
+
+    const void * GGML_CUDA_RESTRICT vx  = args.vx[mat_idx];
+    const void * GGML_CUDA_RESTRICT vy  = vy_;
+    float      * GGML_CUDA_RESTRICT dst = args.dst[mat_idx];
+    const int nrows_x      = args.nrows_x[mat_idx];
+    const int stride_row_x = args.stride_row_x[mat_idx];
+
+    extern __shared__ float2 ptq1_0_ks_multi_part[]; // [R][bpr]
+
+    const int bpr  = ncols_x / QK_PTQ1_0;
+    const int row0 = R * local_bx;
+    const int nr   = min(R, nrows_x - row0);
+    const int g    = fastdiv((uint32_t) threadIdx.x, bpr_fd);
+    const int kb   = threadIdx.x - g*bpr;
+
+    ggml_cuda_pdl_sync();
+
+    if (g < G) {
+        int ua[36];
+        const int * yw = (const int *) vy + (kb / GGML_CUDA_PTQ1_Q8_GROUP_KB) * GGML_CUDA_PTQ1_Q8_GROUP_WORDS
+                                          + kb % GGML_CUDA_PTQ1_Q8_GROUP_KB;
+#pragma unroll
+        for (int k = 0; k < 36; ++k) {
+            ua[k] = ptq1_0_ldg(yw + k * GGML_CUDA_PTQ1_Q8_GROUP_KB);
+        }
+#pragma unroll
+        for (int j = 0; j < RPT; j += ROWS) {
+            uint32_t w[ROWS][7];
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                const int r = min(g + G*(j + i), nr - 1);
+                const uint32_t * p = (const uint32_t *) ((const block_ptq1_0 *) vx +
+                                                         (int64_t) (row0 + r)*stride_row_x + kb);
+#pragma unroll
+                for (int k = 0; k < 7; ++k) {
+                    w[i][k] = ptq1_0_ldg(p + k);
+                }
+            }
+            float dd[ROWS];
+            float aa[ROWS];
+            ptq1_0_ks_block_dot<ROWS>(w, ua, dd, aa);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                const int r = g + G*(j + i);
+                if (r < nr) {
+                    ptq1_0_ks_multi_part[r*bpr + kb] = make_float2(dd[i], aa[i]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int S    = small_k_order ? WARP_SIZE : 4*WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    for (int r = warp; r < nr; r += blockDim.x / WARP_SIZE) {
+        const float2 * p = ptq1_0_ks_multi_part + r*bpr;
+        float tot = 0.0f;
+        for (int w0 = 0; w0 < S; w0 += WARP_SIZE) {
+            float a = 0.0f;
+            for (int k = w0 + lane; k < bpr; k += S) {
+                const float2 v = p[k];
+                a += v.x * v.y;
+            }
+            tot = w0 == 0 ? a : tot + a;
+        }
+        const float sum = warp_reduce_sum<WARP_SIZE>(tot);
+        if (lane == 0) {
+            dst[row0 + r] = sum;
+        }
+    }
+}
+
+template <int G, int RPT, int ROWS, int LB, int MINB>
+static void mul_mat_vec_ptq1_0_ks_multi_launch(
+        ptq1_0_pt_multi_args args, const void * vy,
+        const int ncols_x, const bool small_k_order, cudaStream_t stream) {
+    constexpr int R = G * RPT;
+    const int bpr = ncols_x / QK_PTQ1_0;
+    const int nthreads = (G*bpr + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE;
+    GGML_ASSERT(nthreads <= LB);
+    int total_blocks = 0;
+    for (int m = 0; m < args.n_mats; ++m) {
+        total_blocks += (args.nrows_x[m] + R - 1) / R;
+        args.block_end[m] = total_blocks;
+    }
+    const size_t smem = (size_t) R * bpr * sizeof(float2);
+    const dim3 block_nums(total_blocks, 1, 1);
+    const dim3 block_dims(nthreads, 1, 1);
+    const uint3 bpr_fd = init_fastdiv_values((uint32_t) bpr);
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, smem, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_ks_multi<G, RPT, ROWS, LB, MINB>, lp,
+        args, vy, ncols_x, bpr_fd, small_k_order);
+}
+
+static bool mul_mat_vec_ptq1_0_ks_multi_can_run(const ptq1_0_pt_multi_args & args, const int ncols_x) {
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_DP4A || cc >= GGML_CUDA_CC_BLACKWELL ||
+        !ggml_cuda_ptq1_0_ks_enabled()) {
+        return false;
+    }
+    if (ncols_x % QK_PTQ1_0 != 0 || args.n_mats < 2 || args.n_mats > PTQ1_0_PT_MAX_MATS) {
+        return false;
+    }
+    const int bpr = ncols_x / QK_PTQ1_0;
+    if (!((bpr > 32 && bpr < 64) || (bpr > 128 && bpr <= 160))) {
+        return false;
+    }
+    int total_nrows = 0;
+    for (int m = 0; m < args.n_mats; ++m) {
+        if ((uintptr_t) args.vx[m] % 4 != 0) {
+            return false;
+        }
+        total_nrows += args.nrows_x[m];
+    }
+    if (total_nrows < (cc == GGML_CUDA_CC_DP4A ? 1024 : 4096)) {
+        return false;
+    }
+    const size_t smem = (size_t) 8 * bpr * sizeof(float2);
+    return smem <= ggml_cuda_info().devices[device].smpb;
+}
+
+static bool mul_mat_vec_ptq1_0_ks_multi_switch(
+        const ptq1_0_pt_multi_args & args, const void * vy,
+        const int ncols_x, cudaStream_t stream) {
+    if (!mul_mat_vec_ptq1_0_ks_multi_can_run(args, ncols_x)) {
+        return false;
+    }
+    const int cc  = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int bpr = ncols_x / QK_PTQ1_0;
+    if (bpr > 32 && bpr < 64) {
+        mul_mat_vec_ptq1_0_ks_multi_launch<4, 2, 2, 256, 4>(args, vy, ncols_x, true, stream);
+        return true;
+    }
+    if (bpr > 128 && bpr <= 160) {
+        if (cc == GGML_CUDA_CC_DP4A) {
+            mul_mat_vec_ptq1_0_ks_multi_launch<1, 8, 2, 160, 4>(args, vy, ncols_x, false, stream);
+        } else {
+            mul_mat_vec_ptq1_0_ks_multi_launch<1, 8, 2, 160, 6>(args, vy, ncols_x, false, stream);
         }
         return true;
     }
