@@ -5623,7 +5623,12 @@ static int ggml_cuda_try_mmvf_pair(ggml_backend_cuda_context & ctx, ggml_cgraph 
         ++k;
     }
     if (k < cgraph->n_nodes && (cgraph->nodes[k]->op == GGML_OP_ADD || cgraph->nodes[k]->op == GGML_OP_GLU)) {
-        return 0;
+        const ggml_tensor * ks0 = cgraph->nodes[k]->src[0];
+        const ggml_tensor * ks1 = cgraph->nodes[k]->src[1];
+        if (ks0 == mm1 || ks1 == mm1 ||
+                (ks0 && ks0->view_src == mm1) || (ks1 && ks1->view_src == mm1)) {
+            return 0;
+        }
     }
     const ggml_cuda_byte_range r0 = ggml_cuda_tensor_range(mm0);
     const ggml_cuda_byte_range r1 = ggml_cuda_tensor_range(mm1);
