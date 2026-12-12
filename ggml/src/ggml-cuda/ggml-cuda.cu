@@ -7074,12 +7074,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n;
         }
     }
-    // Parallel PTQ1_0 projections sharing src1 (e.g., Q+K+V or Q+K+V+Z): quantize src1 once and launch one _pt grid.
+    // Parallel PTQ1_0 projections sharing src1 (e.g., Q+K+V or Q+K+V+Z): quantize src1 once and launch one _pt/_ks grid.
+    const int32_t ptq1_hint = ggml_get_op_params_i32(node, 1);
     if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_PTQ1_0 &&
             node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
             node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
             node->ne[2] == 1 && node->ne[3] == 1 &&
-            ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE) {
+            (ptq1_hint == GGML_HINT_NONE || ptq1_hint == GGML_HINT_SRC0_IS_HADAMARD)) {
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         const ggml_tensor * src1 = node->src[1];
         if (ggml_cuda_should_use_mmvq(GGML_TYPE_PTQ1_0, cc, src1->ne[1])) {
@@ -7090,7 +7091,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         nxt->src[0]->type != GGML_TYPE_PTQ1_0 || nxt->type != GGML_TYPE_F32 ||
                         nxt->src[0]->ne[2] != 1 || nxt->src[0]->ne[3] != 1 ||
                         nxt->ne[2] != 1 || nxt->ne[3] != 1 ||
-                        ggml_get_op_params_i32(nxt, 1) != GGML_HINT_NONE) {
+                        ggml_get_op_params_i32(nxt, 1) != ptq1_hint) {
                     break;
                 }
                 ++m_max;
