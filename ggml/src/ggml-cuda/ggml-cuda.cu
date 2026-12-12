@@ -7255,7 +7255,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return n;
         }
     }
-    // Parallel PTQ1_0 projections sharing src1 (e.g., Q+K+V or Q+K+V+Z): quantize src1 once and launch one _pt/_ks grid.
+// Parallel PTQ1_0 projections sharing src1 (e.g., Q+K+V or Q+K+V+Z): quantize src1 once and launch one _pt/_ks grid.
     const int32_t ptq1_hint = ggml_get_op_params_i32(node, 1);
     if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_PTQ1_0 &&
             node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
@@ -7265,39 +7265,114 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         const ggml_tensor * src1 = node->src[1];
         if (ggml_cuda_should_use_mmvq(GGML_TYPE_PTQ1_0, cc, src1->ne[1])) {
-            int m_max = 1;
-            while (m_max < 4 && i + m_max < cgraph->n_nodes) {
-                const ggml_tensor * nxt = cgraph->nodes[i + m_max];
-                if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1 ||
-                        nxt->src[0]->type != GGML_TYPE_PTQ1_0 || nxt->type != GGML_TYPE_F32 ||
-                        nxt->src[0]->ne[2] != 1 || nxt->src[0]->ne[3] != 1 ||
-                        nxt->ne[2] != 1 || nxt->ne[3] != 1 ||
-                        ggml_get_op_params_i32(nxt, 1) != ptq1_hint) {
-                    break;
-                }
-                ++m_max;
-            }
-            for (int m = m_max; m >= 2; --m) {
-                if (m == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
-                    continue; // preserve Gate+Up+GLU fusion
-                }
-                const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-                const int outs[4] = { i, i + 1, i + 2, i + 3 };
-                if (ggml_can_fuse_subgraph(cgraph, i, m, ops, outs, m) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, m, outs, m)) {
-                    const ggml_tensor * src0s[4];
-                    ggml_tensor * dsts[4];
-                    bool weights_ok = true;
-                    for (int k = 0; k < m; ++k) {
-                        dsts[k] = cgraph->nodes[i + k];
-                        src0s[k] = dsts[k]->src[0];
-                        if (ggml_backend_buffer_get_usage(src0s[k]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-                                ggml_nbytes(src0s[k]) != ggml_backend_buffer_get_alloc_size(src0s[k]->buffer, src0s[k])) {
-                            weights_ok = false;
+            auto ptq1_weight_ok = [](const ggml_tensor * w) -> bool {
+                return w != nullptr && w->buffer != nullptr &&
+                       !(ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                         ggml_nbytes(w) != ggml_backend_buffer_get_alloc_size(w->buffer, w));
+            };
+
+            if (cc == 610 && cuda_ctx->stream_context().concurrent_events.empty()) {
+                // Pascal (sm_61): bounded lookahead + safe hoisting across intervening post-ops on Q/K/V.
+                auto is_fwht_pooled = [](const ggml_tensor * t) -> bool {
+                    if (g_fwht_q8_ctx == nullptr || t == nullptr) {
+                        return false;
+                    }
+                    const auto it = g_fwht_q8_ctx->entries.find(t);
+                    return it != g_fwht_q8_ctx->entries.end() && it->second.data != t->data;
+                };
+                bool mm0_ok = ptq1_weight_ok(node->src[0]) && node->data != nullptr && node->buffer != nullptr;
+                if (mm0_ok) {
+                    const ggml_cuda_byte_range r0 = ggml_cuda_tensor_range(node);
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const ggml_tensor * src = node->src[s];
+                        if (src != nullptr && !is_fwht_pooled(src)) {
+                            if (!src->data || !src->buffer ||
+                                    ggml_cuda_ranges_overlap(r0, ggml_cuda_tensor_range(src))) {
+                                mm0_ok = false;
+                                break;
+                            }
                         }
                     }
-                    if (weights_ok && ggml_cuda_mul_mat_vec_ptq1_0_multi(*cuda_ctx, m, src0s, src1, dsts)) {
-                        return m - 1;
+                }
+                if (mm0_ok) {
+                    int selected[4] = { i, -1, -1, -1 };
+                    int m_max = 1;
+                    const int k_end = std::min(i + 24, cgraph->n_nodes - 1);
+                    for (int k = i + 1; k <= k_end && m_max < 4; ++k) {
+                        const ggml_tensor * nxt = cgraph->nodes[k];
+                        if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1 ||
+                                !nxt->src[0] || nxt->src[0]->type != GGML_TYPE_PTQ1_0 || nxt->type != GGML_TYPE_F32 ||
+                                nxt->src[0]->ne[2] != 1 || nxt->src[0]->ne[3] != 1 ||
+                                nxt->ne[2] != 1 || nxt->ne[3] != 1 ||
+                                ggml_get_op_params_i32(nxt, 1) != ptq1_hint ||
+                                !ptq1_weight_ok(nxt->src[0])) {
+                            continue;
+                        }
+                        if (!ggml_cuda_can_hoist_sibling_mul_mat(
+                                *cuda_ctx, cgraph, selected, m_max, k, /*allow_fwht_q8_pool=*/ true)) {
+                            continue;
+                        }
+                        selected[m_max++] = k;
+                    }
+                    for (int m = m_max; m >= 2; --m) {
+                        if (m == 2 && selected[1] == i + 1 && i + 2 < cgraph->n_nodes &&
+                                cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+                            continue; // preserve Gate+Up+GLU fusion
+                        }
+                        const ggml_tensor * src0s[4];
+                        ggml_tensor * dsts[4];
+                        for (int p = 0; p < m; ++p) {
+                            dsts[p]  = cgraph->nodes[selected[p]];
+                            src0s[p] = dsts[p]->src[0];
+                        }
+                        if (ggml_cuda_mul_mat_vec_ptq1_0_multi(*cuda_ctx, m, src0s, src1, dsts)) {
+                            for (int p = 1; p < m; ++p) {
+                                const int dst_idx = i + p;
+                                const int src_idx = selected[p];
+                                if (src_idx > dst_idx) {
+                                    std::rotate(cgraph->nodes + dst_idx,
+                                                cgraph->nodes + src_idx,
+                                                cgraph->nodes + src_idx + 1);
+                                }
+                            }
+                            return m - 1;
+                        }
+                    }
+                }
+            } else {
+                int m_max = 1;
+                while (m_max < 4 && i + m_max < cgraph->n_nodes) {
+                    const ggml_tensor * nxt = cgraph->nodes[i + m_max];
+                    if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1 ||
+                            nxt->src[0]->type != GGML_TYPE_PTQ1_0 || nxt->type != GGML_TYPE_F32 ||
+                            nxt->src[0]->ne[2] != 1 || nxt->src[0]->ne[3] != 1 ||
+                            nxt->ne[2] != 1 || nxt->ne[3] != 1 ||
+                            ggml_get_op_params_i32(nxt, 1) != ptq1_hint) {
+                        break;
+                    }
+                    ++m_max;
+                }
+                for (int m = m_max; m >= 2; --m) {
+                    if (m == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+                        continue; // preserve Gate+Up+GLU fusion
+                    }
+                    const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                    const int outs[4] = { i, i + 1, i + 2, i + 3 };
+                    if (ggml_can_fuse_subgraph(cgraph, i, m, ops, outs, m) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, m, outs, m)) {
+                        const ggml_tensor * src0s[4];
+                        ggml_tensor * dsts[4];
+                        bool weights_ok = true;
+                        for (int k = 0; k < m; ++k) {
+                            dsts[k] = cgraph->nodes[i + k];
+                            src0s[k] = dsts[k]->src[0];
+                            if (!ptq1_weight_ok(src0s[k])) {
+                                weights_ok = false;
+                            }
+                        }
+                        if (weights_ok && ggml_cuda_mul_mat_vec_ptq1_0_multi(*cuda_ctx, m, src0s, src1, dsts)) {
+                            return m - 1;
+                        }
                     }
                 }
             }
