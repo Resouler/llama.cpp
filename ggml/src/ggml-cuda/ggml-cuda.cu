@@ -5592,11 +5592,200 @@ static int ggml_cuda_try_batched_cpy(ggml_backend_cuda_context * cuda_ctx, ggml_
     return last - i;
 }
 
-// Two consecutive independent F32/F16/BF16 mat-vecs on the same activation (the GDN alpha and beta projections, which
+static bool ggml_cuda_can_hoist_sibling_mul_mat(const ggml_backend_cuda_context & ctx,
+                                                const ggml_cgraph *                 cgraph,
+                                                const int *                         selected,
+                                                const int                           n_selected,
+                                                const int                           cand_idx,
+                                                const bool                          allow_fwht_q8_pool) {
+    const ggml_tensor * cand = cgraph->nodes[cand_idx];
+    if ((cand->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    if (!ctx.fwht_q8().precomputed.empty() && ctx.fwht_q8().precomputed.count(cand)) {
+        return false;
+    }
+    if (!ctx.gdn_conv().done.empty() && ctx.gdn_conv().done.count(cand)) {
+        return false;
+    }
+
+    auto has_valid_range = [](const ggml_tensor * t) -> bool {
+        return t != nullptr && t->data != nullptr && t->buffer != nullptr;
+    };
+    auto is_fwht_pooled_src = [&](const ggml_tensor * src) -> bool {
+        if (!allow_fwht_q8_pool || g_fwht_q8_ctx == nullptr || src == nullptr) {
+            return false;
+        }
+        const auto it = g_fwht_q8_ctx->entries.find(src);
+        return it != g_fwht_q8_ctx->entries.end() && it->second.data != src->data;
+    };
+
+    if (!has_valid_range(cand)) {
+        return false;
+    }
+    const ggml_cuda_byte_range r_cand = ggml_cuda_tensor_range(cand);
+    const int first_idx = selected[0];
+
+    // 1. Data-dependency check: cand and its view_src chains must not depend on [first_idx, cand_idx - 1].
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        for (const ggml_tensor * cur = cand->src[s]; cur != nullptr; cur = cur->view_src) {
+            for (int p = first_idx; p < cand_idx; ++p) {
+                if (cgraph->nodes[p] == cur) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2. Self-disjointness of cand dst vs cand srcs.
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (cand->src[s] != nullptr && !is_fwht_pooled_src(cand->src[s])) {
+            if (!has_valid_range(cand->src[s]) ||
+                    ggml_cuda_ranges_overlap(r_cand, ggml_cuda_tensor_range(cand->src[s]))) {
+                return false;
+            }
+        }
+    }
+
+    // 3. Disjointness against already-selected sibling nodes.
+    for (int p = 0; p < n_selected; ++p) {
+        const ggml_tensor * sel = cgraph->nodes[selected[p]];
+        if (!has_valid_range(sel)) {
+            return false;
+        }
+        const ggml_cuda_byte_range r_sel = ggml_cuda_tensor_range(sel);
+        if (ggml_cuda_ranges_overlap(r_cand, r_sel)) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (sel->src[s] != nullptr && !is_fwht_pooled_src(sel->src[s])) {
+                if (!has_valid_range(sel->src[s]) ||
+                        ggml_cuda_ranges_overlap(r_cand, ggml_cuda_tensor_range(sel->src[s]))) {
+                    return false;
+                }
+            }
+            if (cand->src[s] != nullptr && !is_fwht_pooled_src(cand->src[s])) {
+                if (!has_valid_range(cand->src[s]) ||
+                        ggml_cuda_ranges_overlap(r_sel, ggml_cuda_tensor_range(cand->src[s]))) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. Memory-aliasing safety against all intervening computed nodes in (first_idx, cand_idx).
+    for (int j = first_idx + 1; j < cand_idx; ++j) {
+        bool is_sel = false;
+        for (int p = 1; p < n_selected; ++p) {
+            if (selected[p] == j) {
+                is_sel = true;
+                break;
+            }
+        }
+        if (is_sel) {
+            continue;
+        }
+        const ggml_tensor * u = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(u) || (u->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (!has_valid_range(u)) {
+            return false;
+        }
+        const ggml_cuda_byte_range r_u = ggml_cuda_tensor_range(u);
+        if (ggml_cuda_ranges_overlap(r_cand, r_u)) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (u->src[s] != nullptr) {
+                if (!has_valid_range(u->src[s]) ||
+                        ggml_cuda_ranges_overlap(r_cand, ggml_cuda_tensor_range(u->src[s]))) {
+                    return false;
+                }
+            }
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (cand->src[s] != nullptr && !is_fwht_pooled_src(cand->src[s])) {
+                if (!has_valid_range(cand->src[s]) ||
+                        ggml_cuda_ranges_overlap(r_u, ggml_cuda_tensor_range(cand->src[s]))) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+// Two independent F32/F16/BF16 mat-vecs on the same activation (the GDN alpha and beta projections, which
 // the fused GDN op consumes raw) as one launch (on by default, GGML_CUDA_GDN_FUSION=0 disables it). Returns the
 // number of nodes consumed.
 static int ggml_cuda_try_mmvf_pair(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * mm0 = cgraph->nodes[i];
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    auto is_mmvf_eligible = [&](const ggml_tensor * mm) -> bool {
+        const ggml_tensor * w = mm->src[0];
+        return mm->op == GGML_OP_MUL_MAT &&
+               ggml_get_op_params_i32(mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+               w != nullptr && w->buffer != nullptr && mm->src[1] != nullptr &&
+               ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+               ggml_cuda_should_use_mmvf(w->type, cc, warp_size, w->ne, w->nb, mm->src[1]->ne[1]);
+    };
+
+    auto leaves_second_to_next_fusion = [&](int j, const ggml_tensor * mm1) -> bool {
+        int k = j + 1;
+        while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+            ++k;
+        }
+        if (k < cgraph->n_nodes && (cgraph->nodes[k]->op == GGML_OP_ADD || cgraph->nodes[k]->op == GGML_OP_GLU)) {
+            const ggml_tensor * ks0 = cgraph->nodes[k]->src[0];
+            const ggml_tensor * ks1 = cgraph->nodes[k]->src[1];
+            if (ks0 == mm1 || ks1 == mm1 ||
+                    (ks0 && ks0->view_src == mm1) || (ks1 && ks1->view_src == mm1)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Pascal (sm_61): bounded lookahead + safe hoisting across intervening ops (e.g., ADD/SOFTPLUS/MUL on alpha).
+    if (cc == 610 && ctx.stream_context().concurrent_events.empty()) {
+        if (!is_mmvf_eligible(mm0) || !mm0->data || !mm0->buffer ||
+                !mm0->src[0]->data || !mm0->src[1]->data || !mm0->src[1]->buffer) {
+            return 0;
+        }
+        const ggml_cuda_byte_range r0 = ggml_cuda_tensor_range(mm0);
+        if (ggml_cuda_ranges_overlap(ggml_cuda_tensor_range(mm0->src[0]), r0) ||
+                ggml_cuda_ranges_overlap(ggml_cuda_tensor_range(mm0->src[1]), r0)) {
+            return 0;
+        }
+        const int j_end = std::min(i + 16, cgraph->n_nodes - 1);
+        for (int j = i + 1; j <= j_end; ++j) {
+            ggml_tensor * mm1 = cgraph->nodes[j];
+            if (!is_mmvf_eligible(mm1)) {
+                continue;
+            }
+            if (mm1->src[1] != mm0->src[1] || mm1->src[0] == mm0 || mm1->src[1] == mm0) {
+                continue;
+            }
+            if (leaves_second_to_next_fusion(j, mm1)) {
+                continue;
+            }
+            if (!ggml_cuda_can_hoist_sibling_mul_mat(ctx, cgraph, &i, 1, j, /*allow_fwht_q8_pool=*/ false)) {
+                continue;
+            }
+            if (ggml_cuda_mul_mat_vec_f_pair(ctx, mm0, mm1)) {
+                if (j > i + 1) {
+                    std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
+                }
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     int j = i + 1;
     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
         ++j;
@@ -5605,12 +5794,8 @@ static int ggml_cuda_try_mmvf_pair(ggml_backend_cuda_context & ctx, ggml_cgraph 
         return 0;
     }
     ggml_tensor * mm1 = cgraph->nodes[j];
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     for (const ggml_tensor * mm : { mm0, mm1 }) {
-        const ggml_tensor * w = mm->src[0];
-        if (mm->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD || !w || !w->buffer ||
-                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-                !ggml_cuda_should_use_mmvf(w->type, cc, ggml_cuda_info().devices[ctx.device].warp_size, w->ne, w->nb, mm->src[1]->ne[1])) {
+        if (!is_mmvf_eligible(mm)) {
             return 0;
         }
     }
@@ -5618,17 +5803,8 @@ static int ggml_cuda_try_mmvf_pair(ggml_backend_cuda_context & ctx, ggml_cgraph 
         return 0;
     }
     // leave a pair whose second product starts another fusion (bias add, GLU) to that fusion
-    int k = j + 1;
-    while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
-        ++k;
-    }
-    if (k < cgraph->n_nodes && (cgraph->nodes[k]->op == GGML_OP_ADD || cgraph->nodes[k]->op == GGML_OP_GLU)) {
-        const ggml_tensor * ks0 = cgraph->nodes[k]->src[0];
-        const ggml_tensor * ks1 = cgraph->nodes[k]->src[1];
-        if (ks0 == mm1 || ks1 == mm1 ||
-                (ks0 && ks0->view_src == mm1) || (ks1 && ks1->view_src == mm1)) {
-            return 0;
-        }
+    if (leaves_second_to_next_fusion(j, mm1)) {
+        return 0;
     }
     const ggml_cuda_byte_range r0 = ggml_cuda_tensor_range(mm0);
     const ggml_cuda_byte_range r1 = ggml_cuda_tensor_range(mm1);
