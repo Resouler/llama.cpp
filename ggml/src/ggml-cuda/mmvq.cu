@@ -2180,15 +2180,13 @@ bool ggml_cuda_mul_mat_vec_ptq1_0_multi(
         src1->ne[2] != 1 || src1->ne[3] != 1) {
         return false;
     }
-    const int64_t ncols_dst = src1->ne[1];
+const int64_t ncols_dst = src1->ne[1];
     const ggml_cuda_q8_1_layout y_layout = ggml_cuda_q8_1_layout_host(GGML_TYPE_PTQ1_0, (int) ncols_dst, false, true);
-    if (y_layout == GGML_CUDA_Q8_1_SOA_ISUM || y_layout == GGML_CUDA_Q8_1_Q1B) {
+    if (y_layout == GGML_CUDA_Q8_1_Q1B) {
         return false;
     }
 
     const int64_t ne10 = src1->ne[0];
-    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    const int64_t s11 = ne10_padded / QK8_1;
     const size_t ts_src0 = ggml_type_size(GGML_TYPE_PTQ1_0);
     const size_t ts_src1 = ggml_type_size(GGML_TYPE_F32);
     const size_t ts_dst  = ggml_type_size(GGML_TYPE_F32);
@@ -2203,6 +2201,22 @@ bool ggml_cuda_mul_mat_vec_ptq1_0_multi(
         args.stride_col_dst[m] = (int) (dst[m]->nb[1] / ts_dst);
     }
 
+    if (y_layout == GGML_CUDA_Q8_1_SOA_ISUM) {
+#if defined(GGML_USE_MUSA)
+        return false;
+#else
+        if (ncols_dst != 1 || !mul_mat_vec_ptq1_0_ks_multi_can_run(args, (int) ne10)) {
+            return false;
+        }
+#endif
+    }
+
+    int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    if (y_layout == GGML_CUDA_Q8_1_SOA_ISUM) {
+        ne10_padded = GGML_PAD(ne10_padded, GGML_CUDA_PTQ1_K_PAD);
+    }
+    const int64_t s11 = ne10_padded / QK8_1;
+
     cudaStream_t stream = ctx.stream();
     const ggml_cuda_fwht_q8 * pre_q8 = ctx.fwht_q8().find(src1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
@@ -2214,6 +2228,13 @@ bool ggml_cuda_mul_mat_vec_ptq1_0_multi(
         src1_q8_1_d = src1_q8_1.alloc(ncols_dst * ne10_padded * sizeof(block_q8_1) / QK8_1);
         quantize_row_q8_1_cuda((const float *) src1->data, nullptr, src1_q8_1.get(), y_layout, ne10,
             src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1, ne10_padded, ncols_dst, 1, 1, stream);
+    }
+    if (y_layout == GGML_CUDA_Q8_1_SOA_ISUM) {
+#if !defined(GGML_USE_MUSA)
+        return mul_mat_vec_ptq1_0_ks_multi_switch(args, src1_q8_1_d, (int) ne10, stream);
+#else
+        return false;
+#endif
     }
     return mul_mat_vec_ptq1_0_pt_multi_switch(args, src1_q8_1_d, (int) ne10, (int) ncols_dst, (int) s11, stream);
 #endif
