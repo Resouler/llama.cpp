@@ -5592,7 +5592,7 @@ static int ggml_cuda_try_batched_cpy(ggml_backend_cuda_context * cuda_ctx, ggml_
     return last - i;
 }
 
-static bool ggml_cuda_can_hoist_sibling_mul_mat(const ggml_backend_cuda_context & ctx,
+static bool ggml_cuda_can_hoist_sibling_mul_mat(ggml_backend_cuda_context & ctx,
                                                 const ggml_cgraph *                 cgraph,
                                                 const int *                         selected,
                                                 const int                           n_selected,
@@ -7297,7 +7297,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 if (mm0_ok) {
                     int selected[4] = { i, -1, -1, -1 };
                     int m_max = 1;
-                    const int k_end = std::min(i + 24, cgraph->n_nodes - 1);
+                    const int k_end = std::min(i + 48, cgraph->n_nodes - 1);
                     for (int k = i + 1; k <= k_end && m_max < 4; ++k) {
                         const ggml_tensor * nxt = cgraph->nodes[k];
                         if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1 ||
