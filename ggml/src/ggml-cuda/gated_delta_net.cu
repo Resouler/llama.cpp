@@ -276,26 +276,26 @@ gated_delta_net_cuda(const float * q,
 // GGML_CUDA_GDN_L8P_SAB=1 breaks the reduction order (gate test).
 static int gdn_l8p_cfg(const int cc) {
     static const int cfg = getenv("GGML_CUDA_GDN_L8P") ? atoi(getenv("GGML_CUDA_GDN_L8P")) : -1;
-    return cfg >= 0 ? cfg : (ggml_cuda_prefill_opt(cc) ? 1 : 0);
+    return cfg >= 0 ? cfg : (ggml_cuda_prefill_opt(cc) || cc == GGML_CUDA_CC_PASCAL ? 1 : 0);
 }
-template <int T, int NW, int CPL, int U, bool keep_rs_t, bool RAW>
+template <int T, int NW, int CPL, int U, bool keep_rs_t, bool RAW, bool DBUF>
 static void launch_gdn_l8p(const float * q_d, const float * k_d, const float * v_d, const float * g_d, const float * b_d,
         const float * rb_d, const float * ra_d, const float * s_d, float * dst_d, float * state_d,
         int64_t H, int64_t n_tokens, int64_t n_seqs, int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2,
         int64_t sv3, int64_t sb1, int64_t sb2, int64_t sb3, uint3 neqk1_magic, uint3 rq3_magic, float scale,
         int64_t state_slot_stride, int K, const int32_t * s_ids, int64_t s_row_stride, cudaStream_t stream) {
-    constexpr size_t smem = gdn_l8p_smem<T, NW, CPL>::BYTES;
+    constexpr size_t smem = gdn_l8p_smem<T, NW, CPL, DBUF>::BYTES;
     static bool attr_set[GGML_CUDA_MAX_DEVICES] = {false};
     const int dev = ggml_cuda_get_device();
-    if (!attr_set[dev]) {
-        CUDA_CHECK(cudaFuncSetAttribute(gated_delta_net_l8p_cuda<T, NW, CPL, U, keep_rs_t, RAW>,
+    if (smem > 49152 && !attr_set[dev]) {
+        CUDA_CHECK(cudaFuncSetAttribute(gated_delta_net_l8p_cuda<T, NW, CPL, U, keep_rs_t, RAW, DBUF>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         attr_set[dev] = true;
     }
     static const int sab = getenv("GGML_CUDA_GDN_L8P_SAB") ? atoi(getenv("GGML_CUDA_GDN_L8P_SAB")) : 0;
-    const dim3 grid_dims(H, n_seqs, 128 / gdn_l8p_smem<T, NW, CPL>::NCOL);
+    const dim3 grid_dims(H, n_seqs, 128 / gdn_l8p_smem<T, NW, CPL, DBUF>::NCOL);
     const dim3 block_dims(32, NW, 1);
-    ggml_cuda_kernel_launch(gated_delta_net_l8p_cuda<T, NW, CPL, U, keep_rs_t, RAW>,
+    ggml_cuda_kernel_launch(gated_delta_net_l8p_cuda<T, NW, CPL, U, keep_rs_t, RAW, DBUF>,
         ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, stream),
         q_d, k_d, v_d, g_d, b_d, rb_d, ra_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
         sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids, s_row_stride, sab);
@@ -347,50 +347,67 @@ static void launch_gated_delta_net(
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids, s_row_stride);
             break;
         }
-        case 128: {
+case 128: {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             // Opt in until end-to-end measurements establish defaults for each device family.
             static const bool l8_enabled =
                 getenv("GGML_CUDA_GDN_L8") != nullptr && atoi(getenv("GGML_CUDA_GDN_L8")) != 0;
             if constexpr (!KDA && !G_PRECOMPUTED) {
-                const int l8p = gdn_l8p_cfg(cc);
-                if (allow_l8p && l8p > 0 && GGML_CUDA_CC_IS_NVIDIA(cc) &&
-                    ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && warp_size == 32 &&
+                const int l8p  = gdn_l8p_cfg(cc);
+                const int arch = GGML_CUDA_CC_IS_NVIDIA(cc) ? ggml_cuda_highest_compiled_arch(cc) : 0;
+                if (allow_l8p && l8p > 0 && arch >= GGML_CUDA_CC_PASCAL && warp_size == 32 &&
                     cols_per_warp == 4 && n_tokens >= GDN_L8P_MIN_TOKENS) {
+                    const bool dbuf = arch >= GGML_CUDA_CC_AMPERE;
                     int c = l8p;
                     if (c == 1) {
-                        // auto: every block must be resident at once (each block walks all tokens), so pick the
-                        // largest stage T whose shared memory fits ceil(blocks / SMs) blocks per SM
                         static int smpsm[GGML_CUDA_MAX_DEVICES] = {0};
                         const int dev = ggml_cuda_get_device();
                         if (smpsm[dev] == 0) {
                             CUDA_CHECK(cudaDeviceGetAttribute(&smpsm[dev], cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
                         }
-                        const int    nsm    = ggml_cuda_info().devices[dev].nsm;
+                        const int     nsm    = ggml_cuda_info().devices[dev].nsm;
                         const int64_t per_sm = (H * n_seqs * 8 + nsm - 1) / nsm;
                         const size_t  smpbo  = ggml_cuda_info().devices[dev].smpbo;
-                        auto fits = [&](size_t b) { return b <= smpbo && per_sm * (int64_t) (b + 1024) <= smpsm[dev]; };
-                        c = fits(gdn_l8p_smem<32, 4, 1>::BYTES) ? 12 : fits(gdn_l8p_smem<16, 4, 1>::BYTES) ? 16 :
-                            fits(gdn_l8p_smem<8, 4, 1>::BYTES) ? 17 : 0;
+                        if (dbuf) {
+                            // auto: every block must be resident at once (each block walks all tokens), so pick the
+                            // largest stage T whose shared memory fits ceil(blocks / SMs) blocks per SM
+                            auto fits = [&](size_t b) { return b <= smpbo && per_sm * (int64_t) (b + 1024) <= smpsm[dev]; };
+                            c = fits(gdn_l8p_smem<32, 4, 1, true>::BYTES) ? 12 :
+                                fits(gdn_l8p_smem<16, 4, 1, true>::BYTES) ? 16 :
+                                fits(gdn_l8p_smem<8, 4, 1, true>::BYTES)  ? 17 : 0;
+                        } else {
+                            // Pre-Ampere (sm_61): single-buffered SMEM; blocks are independent so target >= 4 CTAs/SM
+                            const size_t s16 = gdn_l8p_smem<16, 4, 1, false>::BYTES;
+                            const size_t s8  = gdn_l8p_smem<8, 4, 1, false>::BYTES;
+                            c = (s16 <= smpbo && 4 * (int64_t) s16 <= smpsm[dev]) ? 13 :
+                                (s8  <= smpbo && 4 * (int64_t) s8  <= smpsm[dev]) ? 17 : 0;
+                        }
                     }
-#define GDN_L8P_LAUNCH(T_, NW_, CPL_, U_) launch_gdn_l8p<T_, NW_, CPL_, U_, keep_rs_t, RAW>(q_d, k_d, v_d, g_d, b_d, rb_d, ra_d,         s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic,          scale, state_slot_stride, K, s_ids, s_row_stride, stream)
+#define GDN_L8P_LAUNCH(T_, NW_, CPL_, U_, DBUF_) launch_gdn_l8p<T_, NW_, CPL_, U_, keep_rs_t, RAW, DBUF_>(q_d, k_d, v_d, g_d, b_d, rb_d, ra_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids, s_row_stride, stream)
+#define GDN_L8P_DISPATCH(DBUF_) \
+                    switch (c) { \
+                        case 3:  GDN_L8P_LAUNCH(32, 4, 1, 1, DBUF_); break; \
+                        case 4:  GDN_L8P_LAUNCH(32, 8, 1, 1, DBUF_); break; \
+                        case 6:  GDN_L8P_LAUNCH(32, 4, 2, 1, DBUF_); break; \
+                        case 10: GDN_L8P_LAUNCH(32, 4, 1, 2, DBUF_); break; \
+                        case 11: GDN_L8P_LAUNCH(32, 4, 1, 4, DBUF_); break; \
+                        case 12: GDN_L8P_LAUNCH(32, 4, 1, 8, DBUF_); break; \
+                        case 13: GDN_L8P_LAUNCH(16, 4, 1, 4, DBUF_); break; \
+                        case 14: GDN_L8P_LAUNCH(32, 8, 1, 4, DBUF_); break; \
+                        case 15: GDN_L8P_LAUNCH(32, 4, 2, 4, DBUF_); break; \
+                        case 16: GDN_L8P_LAUNCH(16, 4, 1, 8, DBUF_); break; \
+                        case 17: GDN_L8P_LAUNCH(8,  4, 1, 8, DBUF_); break; \
+                        default: GDN_L8P_LAUNCH(16, 4, 1, 1, DBUF_); break; \
+                    }
                     if (c > 0) {
-                    switch (c) {
-                        case 3:  GDN_L8P_LAUNCH(32, 4, 1, 1); break;
-                        case 4:  GDN_L8P_LAUNCH(32, 8, 1, 1); break;
-                        case 6:  GDN_L8P_LAUNCH(32, 4, 2, 1); break;
-                        case 10: GDN_L8P_LAUNCH(32, 4, 1, 2); break;
-                        case 11: GDN_L8P_LAUNCH(32, 4, 1, 4); break;
-                        case 12: GDN_L8P_LAUNCH(32, 4, 1, 8); break;
-                        case 13: GDN_L8P_LAUNCH(16, 4, 1, 4); break;
-                        case 14: GDN_L8P_LAUNCH(32, 8, 1, 4); break;
-                        case 15: GDN_L8P_LAUNCH(32, 4, 2, 4); break;
-                        case 16: GDN_L8P_LAUNCH(16, 4, 1, 8); break;
-                        case 17: GDN_L8P_LAUNCH(8, 4, 1, 8); break;
-                        default: GDN_L8P_LAUNCH(16, 4, 1, 1); break;
+                        if (dbuf) {
+                            GDN_L8P_DISPATCH(true);
+                        } else {
+                            GDN_L8P_DISPATCH(false);
+                        }
+                        break;
                     }
-                    break;
-                    }
+#undef GDN_L8P_DISPATCH
 #undef GDN_L8P_LAUNCH
                 }
             }
