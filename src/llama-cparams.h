@@ -70,6 +70,7 @@ struct llama_cparams {
     bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;
     bool kv_unified;
+    bool hybrid_kv_compress;
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
 
