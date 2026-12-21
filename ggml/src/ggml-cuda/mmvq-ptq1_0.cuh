@@ -97,6 +97,15 @@ static __device__ __forceinline__ T ptq1_0_ldg(const T * ptr) {
 #endif
 }
 
+template <typename T>
+static __device__ __forceinline__ T ptq1_0_ldcs(const T * ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 610
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
 // Dot products of nrows PTQ1_0 blocks with the same block index of ncols
 // activation columns. bq[i] points at the weight block of row i, ycol[j] at
 // the PT column base of column j, kbx is the block index along K.
@@ -1219,7 +1228,7 @@ static __global__ void mul_mat_vec_ptq1_0_ks_multi(
                                                          (int64_t) (row0 + r)*stride_row_x + kb);
 #pragma unroll
                 for (int k = 0; k < 7; ++k) {
-                    w[i][k] = ptq1_0_ldg(p + k);
+                   w[i][k] = (nrows_x >= 10240) ? ptq1_0_ldcs(p + k) : ptq1_0_ldg(p + k);
                 }
             }
             float dd[ROWS];
