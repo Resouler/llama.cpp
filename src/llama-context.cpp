@@ -385,6 +385,7 @@ llama_context::llama_context(
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
+    cparams.hybrid_kv_compress = params.hybrid_kv_compress;
     cparams.moe_cache_size = params.moe_cache_size;
 
     // initialized later
