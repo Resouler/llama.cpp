@@ -2400,7 +2400,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                         pruned_any = true;
                                         }
                                     }
-                                }
                             }
 
                             if (pruned_any) {
