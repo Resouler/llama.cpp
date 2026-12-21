@@ -2372,11 +2372,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         did_hybrid_prune = true;
 
                         if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+                            auto * attn = hyb->get_mem_attn();
                             bool pruned_any = false;
 
                             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq_max; ++seq_id) {
-                                const llama_pos p_min = hyb->seq_pos_min(seq_id);
-                                const llama_pos p_max = hyb->seq_pos_max(seq_id);
+                                const llama_pos p_min = attn->seq_pos_min(seq_id);
+                                const llama_pos p_max = attn->seq_pos_max(seq_id);
 
                                 if (p_min < 0 || p_max <= p_min) {
                                     continue;
@@ -2393,7 +2394,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                     const llama_pos drop_p0 = cursor + anchor_len;
                                     const llama_pos drop_p1 = std::min<llama_pos>(cursor + stride, win_start);
 
-                                    if (drop_p1 > drop_p0 && hyb->seq_rm(seq_id, drop_p0, drop_p1)) {
+                                    if (drop_p1 > drop_p0 && attn->seq_rm(seq_id, drop_p0, drop_p1)) {
                                         pruned_any = true;
                                     }
                                 }
