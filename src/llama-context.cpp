@@ -2384,11 +2384,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                 }
 
                                 const llama_pos sink_end  = p_min + 128;
-                                const llama_pos win_start = p_max - 2048;
+                                const llama_pos win_start = p_max - 1536;
 
-                                // Keep 16-token anchor islands every 160 tokens across [sink_end, win_start)
-                                constexpr llama_pos stride     = 160;
-                                constexpr llama_pos anchor_len = 16;
+                                // Adapt stride so surviving anchors stay <= 2,048 cells (leaving ~4,480+ free cells at any depth)
+                                constexpr llama_pos anchor_len  = 16;
+                                constexpr llama_pos max_anchors = 2048;
+                                const llama_pos span   = std::max<llama_pos>(0, win_start - sink_end);
+                                const llama_pos stride = std::max<llama_pos>(160, (span * anchor_len) / max_anchors);
 
                                 for (llama_pos cursor = sink_end; cursor + anchor_len < win_start; cursor += stride) {
                                     const llama_pos drop_p0 = cursor + anchor_len;
@@ -2396,6 +2398,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                                     if (drop_p1 > drop_p0 && attn->seq_rm(seq_id, drop_p0, drop_p1)) {
                                         pruned_any = true;
+                                        }
                                     }
                                 }
                             }
