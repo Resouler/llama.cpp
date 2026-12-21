@@ -2341,7 +2341,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     sched_reserve();
 
-    bool did_optimize = false;
+    bool did_optimize     = false;
+    bool did_hybrid_prune = false;
 
     // handle any pending shifts/copies
     memory_update(false);
@@ -2362,10 +2363,49 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 {
                     LLAMA_LOG_ERROR("%s: unexpected memory context status: %d\n", __func__, mctx->get_status());
 
-                    return -2;
+                    return -3;
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
+                    if (!did_hybrid_prune && cparams.hybrid_kv_compress) {
+                        did_hybrid_prune = true;
+
+                        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+                            bool pruned_any = false;
+
+                            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq_max; ++seq_id) {
+                                const llama_pos p_min = hyb->seq_pos_min(seq_id);
+                                const llama_pos p_max = hyb->seq_pos_max(seq_id);
+
+                                if (p_min < 0 || p_max <= p_min) {
+                                    continue;
+                                }
+
+                                const llama_pos sink_end  = p_min + 128;
+                                const llama_pos win_start = p_max - 2048;
+
+                                // Keep 16-token anchor islands every 160 tokens across [sink_end, win_start)
+                                constexpr llama_pos stride     = 160;
+                                constexpr llama_pos anchor_len = 16;
+
+                                for (llama_pos cursor = sink_end; cursor + anchor_len < win_start; cursor += stride) {
+                                    const llama_pos drop_p0 = cursor + anchor_len;
+                                    const llama_pos drop_p1 = std::min<llama_pos>(cursor + stride, win_start);
+
+                                    if (drop_p1 > drop_p0 && hyb->seq_rm(seq_id, drop_p0, drop_p1)) {
+                                        pruned_any = true;
+                                    }
+                                }
+                            }
+
+                            if (pruned_any) {
+                                LLAMA_LOG_INFO("%s: compacted hybrid attention KV (preserved sinks, 10%% anchors, 2048 window + full DeltaNet state)\n", __func__);
+                                memory_update(true);
+                                continue;
+                            }
+                        }
+                    }
+
                     if (!did_optimize) {
                         did_optimize = true;
 
@@ -2380,6 +2420,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                     return 1;
                 }
+
             case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
                 {
                     LLAMA_LOG_ERROR("%s: compute failed while preparing batch of size %d\n", __func__, balloc->get_n_tokens());
