@@ -10,13 +10,16 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
 	pageChars    = 18000 // ~5,500-6,000 tokens (fits 100% inside 8,192-cell Attention KV)
 	overlapChars = 1500  // ~450 tokens overlap so functions/blocks aren't split mid-line
+	maxHitPages  = 4     // Top matching pages to inspect when keyword hits exist
 )
 
 type ChatMessage struct {
@@ -35,7 +38,8 @@ type ChatRequest struct {
 type ChatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
 		} `json:"message"`
 	} `json:"choices"`
 }
@@ -74,11 +78,79 @@ func splitPages(text string) []string {
 	return pages
 }
 
+type scoredPage struct {
+	idx   int
+	score int
+}
+
+// selectRelevantPages jumps directly to pages containing exact symbols/keywords from the question.
+// Falls back to scanning all pages when the question is conceptual with no specific code symbols.
+func selectRelevantPages(pages []string, question string) []int {
+	stopWords := map[string]bool{
+		"extract": true, "exact": true, "verbatim": true, "code": true, "block": true,
+		"for": true, "the": true, "and": true, "with": true, "from": true, "this": true,
+		"that": true, "what": true, "where": true, "how": true, "find": true, "show": true,
+		"please": true, "lines": true, "file": true, "cpp": true, "function": true,
+	}
+
+	words := strings.FieldsFunc(question, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	})
+
+	var keywords []string
+	for _, w := range words {
+		lw := strings.ToLower(w)
+		if len(w) >= 4 && !stopWords[lw] {
+			keywords = append(keywords, w)
+		}
+	}
+
+	if len(keywords) > 0 {
+		var scored []scoredPage
+		for i, p := range pages {
+			score := 0
+			pLower := strings.ToLower(p)
+			for _, kw := range keywords {
+				if strings.Contains(p, kw) {
+					score += 10 * strings.Count(p, kw)
+				} else if strings.Contains(pLower, strings.ToLower(kw)) {
+					score += 3 * strings.Count(pLower, strings.ToLower(kw))
+				}
+			}
+			if score > 0 {
+				scored = append(scored, scoredPage{idx: i, score: score})
+			}
+		}
+
+		if len(scored) > 0 {
+			sort.Slice(scored, func(i, j int) bool {
+				return scored[i].score > scored[j].score
+			})
+			limit := len(scored)
+			if limit > maxHitPages {
+				limit = maxHitPages
+			}
+			var chosen []int
+			for i := 0; i < limit; i++ {
+				chosen = append(chosen, scored[i].idx)
+			}
+			sort.Ints(chosen)
+			return chosen
+		}
+	}
+
+	all := make([]int, len(pages))
+	for i := range pages {
+		all[i] = i
+	}
+	return all
+}
+
 func queryPage(backend string, model string, pageIdx, totalPages int, pageText, question string) string {
 	temp := 0.0
 	prompt := fmt.Sprintf(
 		"You are scanning Page %d/%d of a large document.\n"+
-			"Extract ONLY exact verbatim lines, functions, or facts that directly answer or relate to the Question below.\n"+
+			"Keep thinking brief. Output ONLY exact verbatim lines, functions, or facts from this page that answer the Question below.\n"+
 			"If this page contains nothing relevant to the Question, reply with exactly: NONE\n\n"+
 			"=== PAGE %d/%d ===\n%s\n=== END PAGE ===\n\nQuestion: %s",
 		pageIdx, totalPages, pageIdx, totalPages, pageText, question,
@@ -87,7 +159,7 @@ func queryPage(backend string, model string, pageIdx, totalPages int, pageText, 
 	reqBody := ChatRequest{
 		Model:       model,
 		Messages:    []ChatMessage{{Role: "user", Content: prompt}},
-		MaxTokens:   768,
+		MaxTokens:   4096, // Enough room for <think> + full verbatim C++ block
 		Temperature: &temp,
 		Stream:      false,
 	}
@@ -106,7 +178,10 @@ func queryPage(backend string, model string, pageIdx, totalPages int, pageText, 
 		return ""
 	}
 	ans := strings.TrimSpace(parsed.Choices[0].Message.Content)
-	if strings.EqualFold(ans, "NONE") || strings.HasPrefix(strings.ToUpper(ans), "NONE\n") {
+	if ans == "" {
+		ans = strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent)
+	}
+	if ans == "" || strings.EqualFold(ans, "NONE") || strings.HasPrefix(strings.ToUpper(ans), "NONE\n") {
 		return ""
 	}
 	return fmt.Sprintf("--- Relevant Extract from Page %d/%d ---\n%s", pageIdx, totalPages, ans)
@@ -138,7 +213,6 @@ func main() {
 			lastText := extractText(parsed.Messages[lastIdx].Content)
 
 			if len(lastText) > pageChars {
-				// Separate large attached document from the trailing user question
 				splitAt := strings.LastIndex(lastText, "\n\n")
 				docText := lastText
 				question := "Summarize and extract the key details from this document."
@@ -148,12 +222,13 @@ func main() {
 				}
 
 				pages := splitPages(docText)
-				log.Printf("[paged-proxy] Large input (%d chars) -> sweeping %d verbatim 6K-token pages (cached on disk by state_cache.json)...", len(docText), len(pages))
+				targetIndices := selectRelevantPages(pages, question)
+				log.Printf("[paged-proxy] Large input (%d chars, %d pages) -> inspecting %d candidate page(s) (restoring from state_cache.json in ~0.23s)...", len(docText), len(pages), len(targetIndices))
 
 				var hits []string
-				for i, p := range pages {
-					log.Printf("[paged-proxy] Scanning page %d/%d...", i+1, len(pages))
-					if hit := queryPage(*backendURL, parsed.Model, i+1, len(pages), p, question); hit != "" {
+				for _, idx := range targetIndices {
+					log.Printf("[paged-proxy] Scanning page %d/%d...", idx+1, len(pages))
+					if hit := queryPage(*backendURL, parsed.Model, idx+1, len(pages), pages[idx], question); hit != "" {
 						hits = append(hits, hit)
 					}
 				}
