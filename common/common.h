@@ -411,7 +411,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     bool has_dft() const {
-        return !draft.mparams.empty() || draft_attn_every >= 0;
+        return !draft.mparams.empty();
     }
 
     bool has_synth() const {
