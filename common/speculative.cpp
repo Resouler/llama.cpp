@@ -4319,6 +4319,8 @@ common_speculative_init_result::common_speculative_init_result(
         if (spec_skip_attn) {
             cparams.draft_attn_every = params.speculative.draft_attn_every;
             cparams.n_seq_max        = params.n_parallel;
+                cparams.n_batch          = 512;
+                cparams.n_ubatch         = 512;
             if (params.speculative.draft_attn_every == 0) {
                 cparams.hybrid_kv_compress = false;
                 cparams.n_ctx              = 64;   // all 16 attn layers skipped -> ~18 MB GDN-only state
