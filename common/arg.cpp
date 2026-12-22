@@ -1764,6 +1764,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_HYBRID_KV_COMPRESS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION}));
     add_opt(common_arg(
+        {"--draft-skip-attn"},
+        "self-speculate by reusing target weights with all full-attention layers skipped (alias for --draft-attn-every 0)",
+        [](common_params & params) {
+            params.speculative.draft_attn_every = 0;
+            auto & types = params.speculative.types;
+            if (types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
+                types.clear();
+            }
+            if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) == types.end()) {
+                types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_SPECULATIVE}));
+    add_opt(common_arg(
+        {"--draft-attn-every"}, "N",
+        "self-speculate by reusing target weights while keeping every N-th full-attention layer (0 = skip all, 4 = 4/16 anchor layers)",
+        [](common_params & params, int value) {
+            params.speculative.draft_attn_every = value;
+            if (value >= 0) {
+                auto & types = params.speculative.types;
+                if (types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
+                    types.clear();
+                }
+                if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) == types.end()) {
+                    types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+                }
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_SPECULATIVE}));
+
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
