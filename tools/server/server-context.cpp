@@ -1315,7 +1315,8 @@ private:
             if (!ifs) {
                 return;
             }
-            const json j = json::parse(ifs);
+            const std::string raw_json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            const json j = json::parse(raw_json);
 
             auto_state_cache_config next_cfg;
             next_cfg.enabled      = json_value(j, "enabled", false);
