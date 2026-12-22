@@ -386,6 +386,7 @@ llama_context::llama_context(
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.hybrid_kv_compress = params.hybrid_kv_compress;
+    cparams.draft_attn_every   = params.draft_attn_every;
     cparams.moe_cache_size = params.moe_cache_size;
 
     // initialized later
@@ -4648,6 +4649,7 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.hybrid_kv_compress          =*/ false,
+        /*.draft_attn_every            =*/ -1,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
