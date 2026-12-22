@@ -1,0 +1,16 @@
+name: Build paged_proxy.exe
+on:
+  workflow_dispatch:
+
+jobs:
+  build-proxy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build paged_proxy.exe
+        run: go build -ldflags="-s -w" -o paged_proxy.exe tools/paged-proxy/main.go
+      - name: Upload paged_proxy.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: paged_proxy-windows-x64
+          path: paged_proxy.exe
