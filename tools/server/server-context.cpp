@@ -1213,7 +1213,8 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool has_spec = has_draft || spec_mtp;
+        const bool has_spec  = has_draft || spec_mtp || (params_base.speculative.draft_attn_every >= 0);
+
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
