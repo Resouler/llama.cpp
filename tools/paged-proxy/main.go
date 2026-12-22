@@ -10,17 +10,96 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 )
 
-const (
-	pageChars    = 18000 // ~5,500-6,000 tokens (fits 100% inside 8,192-cell Attention KV)
-	overlapChars = 1500  // ~450 tokens overlap so functions/blocks aren't split mid-line
-	maxHitPages  = 4     // Top matching pages to inspect when keyword hits exist
-)
+type ProxyConfig struct {
+	Listen            string  `json:"listen"`
+	Backend           string  `json:"backend"`
+	PageChars         int     `json:"page_chars"`
+	OverlapChars      int     `json:"overlap_chars"`
+	MaxHitPages       int     `json:"max_hit_pages"`
+	MaxTokens         int     `json:"max_tokens"` // -1 = unlimited
+	Temperature       float64 `json:"temperature"`
+	TimeoutSeconds    int     `json:"timeout_seconds"`
+	PagePromptPrefix  string  `json:"page_prompt_prefix"`
+	MergePromptPrefix string  `json:"merge_prompt_prefix"`
+}
+
+func defaultConfig() ProxyConfig {
+	return ProxyConfig{
+		Listen:         ":8081",
+		Backend:        "http://127.0.0.1:1234",
+		PageChars:      18000,
+		OverlapChars:   1500,
+		MaxHitPages:    4,
+		MaxTokens:      -1,
+		Temperature:    0.0,
+		TimeoutSeconds: 600,
+		PagePromptPrefix: "Keep thinking brief. Output ONLY exact verbatim lines, functions, or facts from this page that answer the Question below.\n" +
+			"If this page contains nothing relevant to the Question, reply with exactly: NONE",
+		MergePromptPrefix: "Verbatim extracts found across the document (reproduce exact code/text faithfully without omitting lines):",
+	}
+}
+
+func getConfigPath() string {
+	exe, err := os.Executable()
+	if err == nil {
+		return filepath.Join(filepath.Dir(exe), "paged_proxy.json")
+	}
+	return "paged_proxy.json"
+}
+
+func loadConfig() ProxyConfig {
+	cfg := defaultConfig()
+	cfgPath := getConfigPath()
+
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if raw, mErr := json.MarshalIndent(cfg, "", "  "); mErr == nil {
+				_ = os.WriteFile(cfgPath, raw, 0644)
+				log.Printf("[paged-proxy] Created default config at %s", cfgPath)
+			}
+		}
+		return cfg
+	}
+
+	_ = json.Unmarshal(data, &cfg)
+	if cfg.Listen == "" {
+		cfg.Listen = ":8081"
+	}
+	if cfg.Backend == "" {
+		cfg.Backend = "http://127.0.0.1:1234"
+	}
+	if cfg.PageChars <= 0 {
+		cfg.PageChars = 18000
+	}
+	if cfg.OverlapChars < 0 || cfg.OverlapChars >= cfg.PageChars {
+		cfg.OverlapChars = 1500
+	}
+	if cfg.MaxHitPages < 0 {
+		cfg.MaxHitPages = 4
+	}
+	if cfg.MaxTokens == 0 {
+		cfg.MaxTokens = -1
+	}
+	if cfg.TimeoutSeconds <= 0 {
+		cfg.TimeoutSeconds = 600
+	}
+	if strings.TrimSpace(cfg.PagePromptPrefix) == "" {
+		cfg.PagePromptPrefix = defaultConfig().PagePromptPrefix
+	}
+	if strings.TrimSpace(cfg.MergePromptPrefix) == "" {
+		cfg.MergePromptPrefix = defaultConfig().MergePromptPrefix
+	}
+	return cfg
+}
 
 type ChatMessage struct {
 	Role    string      `json:"role"`
@@ -62,10 +141,14 @@ func extractText(content interface{}) string {
 	return ""
 }
 
-func splitPages(text string) []string {
+func splitPages(text string, pageChars, overlapChars int) []string {
 	var pages []string
 	n := len(text)
-	for start := 0; start < n; start += (pageChars - overlapChars) {
+	step := pageChars - overlapChars
+	if step <= 0 {
+		step = pageChars
+	}
+	for start := 0; start < n; start += step {
 		end := start + pageChars
 		if end > n {
 			end = n
@@ -83,9 +166,15 @@ type scoredPage struct {
 	score int
 }
 
-// selectRelevantPages jumps directly to pages containing exact symbols/keywords from the question.
-// Falls back to scanning all pages when the question is conceptual with no specific code symbols.
-func selectRelevantPages(pages []string, question string) []int {
+func selectRelevantPages(pages []string, question string, maxHitPages int) []int {
+	if maxHitPages == 0 {
+		all := make([]int, len(pages))
+		for i := range pages {
+			all[i] = i
+		}
+		return all
+	}
+
 	stopWords := map[string]bool{
 		"extract": true, "exact": true, "verbatim": true, "code": true, "block": true,
 		"for": true, "the": true, "and": true, "with": true, "from": true, "this": true,
@@ -146,27 +235,25 @@ func selectRelevantPages(pages []string, question string) []int {
 	return all
 }
 
-func queryPage(backend string, model string, pageIdx, totalPages int, pageText, question string) string {
-	temp := 0.0
+func queryPage(cfg ProxyConfig, model string, pageIdx, totalPages int, pageText, question string) string {
+	temp := cfg.Temperature
 	prompt := fmt.Sprintf(
-		"You are scanning Page %d/%d of a large document.\n"+
-			"Keep thinking brief. Output ONLY exact verbatim lines, functions, or facts from this page that answer the Question below.\n"+
-			"If this page contains nothing relevant to the Question, reply with exactly: NONE\n\n"+
+		"You are scanning Page %d/%d of a large document.\n%s\n\n"+
 			"=== PAGE %d/%d ===\n%s\n=== END PAGE ===\n\nQuestion: %s",
-		pageIdx, totalPages, pageIdx, totalPages, pageText, question,
+		pageIdx, totalPages, cfg.PagePromptPrefix, pageIdx, totalPages, pageText, question,
 	)
 
 	reqBody := ChatRequest{
 		Model:       model,
 		Messages:    []ChatMessage{{Role: "user", Content: prompt}},
-		MaxTokens:   4096, // Enough room for <think> + full verbatim C++ block
+		MaxTokens:   cfg.MaxTokens,
 		Temperature: &temp,
 		Stream:      false,
 	}
 	raw, _ := json.Marshal(reqBody)
 
-	client := &http.Client{Timeout: 10 * time.Minute}
-	resp, err := client.Post(backend+"/v1/chat/completions", "application/json", bytes.NewReader(raw))
+	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
+	resp, err := client.Post(cfg.Backend+"/v1/chat/completions", "application/json", bytes.NewReader(raw))
 	if err != nil {
 		log.Printf("[paged-proxy] page %d/%d error: %v", pageIdx, totalPages, err)
 		return ""
@@ -188,76 +275,91 @@ func queryPage(backend string, model string, pageIdx, totalPages int, pageText, 
 }
 
 func main() {
-	listenAddr := flag.String("listen", ":8081", "Proxy listen address")
-	backendURL := flag.String("backend", "http://127.0.0.1:8080", "Upstream llama-server URL")
+	bootCfg := loadConfig()
+	listenFlag := flag.String("listen", "", "Override listen address from paged_proxy.json")
+	backendFlag := flag.String("backend", "", "Override backend URL from paged_proxy.json")
 	flag.Parse()
 
-	target, err := url.Parse(*backendURL)
-	if err != nil {
-		log.Fatal(err)
+	listenAddr := bootCfg.Listen
+	if *listenFlag != "" {
+		listenAddr = *listenFlag
 	}
-	reverseProxy := httputil.NewSingleHostReverseProxy(target)
 
-	http.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		bodyBytes, err := io.ReadAll(r.Body)
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		cfg := loadConfig() // Hot-reload on every request
+		if *backendFlag != "" {
+			cfg.Backend = *backendFlag
+		}
+
+		target, err := url.Parse(cfg.Backend)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, "Invalid backend URL in paged_proxy.json", http.StatusInternalServerError)
 			return
 		}
-		r.Body.Close()
 
-		var generic map[string]interface{}
-		var parsed ChatRequest
-		if err := json.Unmarshal(bodyBytes, &generic); err == nil && json.Unmarshal(bodyBytes, &parsed) == nil && len(parsed.Messages) > 0 {
-			lastIdx := len(parsed.Messages) - 1
-			lastText := extractText(parsed.Messages[lastIdx].Content)
+		if r.URL.Path == "/v1/chat/completions" && r.Method == http.MethodPost {
+			bodyBytes, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			r.Body.Close()
 
-			if len(lastText) > pageChars {
-				splitAt := strings.LastIndex(lastText, "\n\n")
-				docText := lastText
-				question := "Summarize and extract the key details from this document."
-				if splitAt > pageChars/2 && len(lastText)-splitAt < 2000 {
-					docText = lastText[:splitAt]
-					question = strings.TrimSpace(lastText[splitAt:])
-				}
+			var generic map[string]interface{}
+			var parsed ChatRequest
+			if err := json.Unmarshal(bodyBytes, &generic); err == nil && json.Unmarshal(bodyBytes, &parsed) == nil && len(parsed.Messages) > 0 {
+				lastIdx := len(parsed.Messages) - 1
+				lastText := extractText(parsed.Messages[lastIdx].Content)
 
-				pages := splitPages(docText)
-				targetIndices := selectRelevantPages(pages, question)
-				log.Printf("[paged-proxy] Large input (%d chars, %d pages) -> inspecting %d candidate page(s) (restoring from state_cache.json in ~0.23s)...", len(docText), len(pages), len(targetIndices))
+				if len(lastText) > cfg.PageChars {
+					splitAt := strings.LastIndex(lastText, "\n\n")
+					docText := lastText
+					question := "Summarize and extract the key details from this document."
+					if splitAt > cfg.PageChars/2 && len(lastText)-splitAt < 2000 {
+						docText = lastText[:splitAt]
+						question = strings.TrimSpace(lastText[splitAt:])
+					}
 
-				var hits []string
-				for _, idx := range targetIndices {
-					log.Printf("[paged-proxy] Scanning page %d/%d...", idx+1, len(pages))
-					if hit := queryPage(*backendURL, parsed.Model, idx+1, len(pages), pages[idx], question); hit != "" {
-						hits = append(hits, hit)
+					pages := splitPages(docText, cfg.PageChars, cfg.OverlapChars)
+					targetIndices := selectRelevantPages(pages, question, cfg.MaxHitPages)
+					log.Printf("[paged-proxy] Large input (%d chars, %d pages) -> inspecting %d candidate page(s)...", len(docText), len(pages), len(targetIndices))
+
+					var hits []string
+					for _, idx := range targetIndices {
+						log.Printf("[paged-proxy] Scanning page %d/%d...", idx+1, len(pages))
+						if hit := queryPage(cfg, parsed.Model, idx+1, len(pages), pages[idx], question); hit != "" {
+							hits = append(hits, hit)
+						}
+					}
+
+					var merged string
+					if len(hits) > 0 {
+						merged = cfg.MergePromptPrefix + "\n\n" + strings.Join(hits, "\n\n") + "\n\nUser Question: " + question
+					} else {
+						merged = "No exact matches were found across the document pages for: " + question
+					}
+
+					if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 0 {
+						if lastMsg, ok := msgs[len(msgs)-1].(map[string]interface{}); ok {
+							lastMsg["content"] = merged
+						}
 					}
 				}
 
-				var merged string
-				if len(hits) > 0 {
-					merged = "Verbatim extracts found across the document:\n\n" + strings.Join(hits, "\n\n") + "\n\nUser Question: " + question
-				} else {
-					merged = "No exact matches were found across the document pages for: " + question
-				}
-
-				if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 0 {
-					if lastMsg, ok := msgs[len(msgs)-1].(map[string]interface{}); ok {
-						lastMsg["content"] = merged
-					}
+				if _, hasMax := generic["max_tokens"]; !hasMax {
+					generic["max_tokens"] = cfg.MaxTokens
 				}
 				bodyBytes, _ = json.Marshal(generic)
 			}
+
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			r.ContentLength = int64(len(bodyBytes))
 		}
 
-		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-		r.ContentLength = int64(len(bodyBytes))
-		reverseProxy.ServeHTTP(w, r)
+		httputil.NewSingleHostReverseProxy(target).ServeHTTP(w, r)
 	})
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		reverseProxy.ServeHTTP(w, r)
-	})
-
-	log.Printf("[paged-proxy] Listening on http://127.0.0.1%s -> forwarding to %s", *listenAddr, *backendURL)
-	log.Fatal(http.ListenAndServe(*listenAddr, nil))
+	log.Printf("[paged-proxy] Listening on http://127.0.0.1%s -> forwarding to %s (config: %s)", listenAddr, bootCfg.Backend, getConfigPath())
+	log.Fatal(http.ListenAndServe(listenAddr, nil))
 }
+
