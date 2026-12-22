@@ -1074,6 +1074,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     std::vector<common_params_sampling> smpls_cfg;
 
+    // Adaptive circuit breaker with 16-token batched mmq catch-up
+    float   ema_acc      = 3.0f;
+    int32_t pause_tokens = 0;
+
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -1145,13 +1149,18 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        ema_acc      = 3.0f;
+        pause_tokens = 0;
+        batch.clear();
     }
 
     bool process(const common_batch & batch_in) override {
         auto * ctx_dft = params.ctx_dft;
 
         // copy the entries to a batch owned by the draft context, only the last token is output
-        batch.clear();
+        if (pause_tokens == 0) {
+            batch.clear();
+        }
         const int32_t n_tokens = batch_in.size();
         for (int32_t k = 0; k < n_tokens; ++k) {
             const auto & t = batch_in.tokens[k];
@@ -1182,6 +1191,23 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             return true;
         }
 
+        // Update EMA from previous verification step (1 token = 0 drafts accepted, N tokens = N-1 drafts accepted)
+        if (pause_tokens == 0 && n_tokens <= params.n_max + 1) {
+            ema_acc = 0.85f * ema_acc + 0.15f * (float) n_tokens;
+            if (ema_acc < 2.2f) {
+                pause_tokens = 16;
+            }
+        }
+
+        // Accumulate 16 tokens while paused on low-acceptance prose, then flush in 1 batched mmq pass (0.33 GB/tok)
+        if (pause_tokens > 0 && batch.size() < 16) {
+            --pause_tokens;
+            return true;
+        }
+        if (pause_tokens > 0) {
+            pause_tokens = 0; // flushed >= 16 tokens; allow 1 probe on next draft()
+        }
+        
         const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
 
         if (ret != 0) {
@@ -1209,6 +1235,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 continue;
             }
 
+            // Skip drafting while circuit breaker is accumulating catch-up tokens
+            if (pause_tokens > 0) {
+                continue;
+            }
+            
             n_drafting++;
             drafting[seq_id] = true;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
@@ -4207,10 +4238,11 @@ common_speculative_init_result::common_speculative_init_result(
       llama_model * model_tgt,
     llama_context * ctx_tgt) :
     pimpl(new impl{}) {
-    const bool has_draft = params.speculative.has_dft();
+    const bool has_draft = !params.speculative.draft.mparams.empty();
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_skip_attn = params.speculative.draft_attn_every >= 0;
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -4281,10 +4313,24 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
-    } else if (spec_mtp) {
+    } else if (spec_mtp || spec_skip_attn) {
         model_path = params.model.path;
 
-        LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+        if (spec_skip_attn) {
+            cparams.draft_attn_every = params.speculative.draft_attn_every;
+            cparams.n_seq_max        = params.n_parallel;
+            if (params.speculative.draft_attn_every == 0) {
+                cparams.hybrid_kv_compress = false;
+                cparams.n_ctx              = 64;   // all 16 attn layers skipped -> ~18 MB GDN-only state
+            } else {
+                cparams.hybrid_kv_compress = true;
+                cparams.n_ctx              = 8192; // 4/16 anchor attn layers -> ~160 MB KV + GDN state
+            }
+            LOG_INF("%s: creating self-speculative draft context (draft_attn_every=%d, n_ctx=%u) against '%s'\n",
+                    __func__, cparams.draft_attn_every, cparams.n_ctx, model_path.c_str());
+        } else {
+            LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
