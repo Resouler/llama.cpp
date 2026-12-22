@@ -214,19 +214,35 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            bool keep_attn = true;
+            if (cparams.draft_attn_every >= 0) {
+                const int attn_idx = il / 4; // 0..15 for the 16 attention layers (il = 3, 7, ..., 63)
+                keep_attn = (cparams.draft_attn_every > 0) &&
+                            (((attn_idx + 1) % cparams.draft_attn_every) == 0);
+            }
+
+            if (keep_attn) {
+                cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            } else {
+                cur = nullptr;
+            }
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
-            cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
+            if (cur != nullptr) {
+                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+            }
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
         // Residual connection
-        cur = ggml_add(ctx0, cur, inpSA);
-        cb(cur, "attn_residual", il);
+        if (cur != nullptr) {
+            cur = ggml_add(ctx0, cur, inpSA);
+            cb(cur, "attn_residual", il);
+        } else {
+            cur = inpSA;
+        }
 
-        // Save the tensor before post-attention norm for residual connection
         ggml_tensor * ffn_residual = cur;
 
         // Post-attention norm
