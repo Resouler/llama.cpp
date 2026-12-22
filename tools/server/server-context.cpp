@@ -23,15 +23,20 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <iomanip>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <sstream>
+#include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <fstream>
 
@@ -418,10 +423,14 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
+    // auto disk state cache: target prefix length to snapshot during prompt eval (0 = inactive)
+    size_t auto_cache_save_n = 0;
+	
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        auto_cache_save_n = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1127,6 +1136,505 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // automatic disk state cache (state_cache.json)
+    struct auto_state_cache_config {
+        bool        enabled      = false;
+        std::string cache_dir    = "H:\\Bonsai_state_cache";
+        int32_t     min_tokens   = 4096;
+        double      max_cache_gb = 16.0;
+    };
+
+    struct auto_state_cache_mgr {
+        auto_state_cache_config cfg;
+        std::filesystem::path config_path;
+        std::filesystem::file_time_type last_mtime {};
+        uintmax_t last_size = 0;
+        bool has_loaded_file = false;
+        std::unordered_set<uint64_t> disk_hashes;
+    } auto_cache;
+
+    static void fnv1a_mix_bytes(uint64_t & h, const void * data, size_t len) {
+        const uint8_t * p = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    }
+
+    template <typename T>
+    static void fnv1a_mix_val(uint64_t & h, const T & v) {
+        static_assert(std::is_trivially_copyable<T>::value, "fnv1a_mix_val requires trivially copyable type");
+        fnv1a_mix_bytes(h, &v, sizeof(v));
+    }
+
+    static bool parse_auto_cache_filename(const std::string & name, uint64_t & hash_out) {
+        // format: auto_<16_hex_digits>.bin (25 chars)
+        if (name.size() != 25 || name.compare(0, 5, "auto_") != 0 || name.compare(21, 4, ".bin") != 0) {
+            return false;
+        }
+        uint64_t val = 0;
+        for (size_t i = 5; i < 21; ++i) {
+            const unsigned char c = static_cast<unsigned char>(name[i]);
+            if (!std::isxdigit(c)) {
+                return false;
+            }
+            val <<= 4;
+            if (c >= '0' && c <= '9') {
+                val |= static_cast<uint64_t>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                val |= static_cast<uint64_t>(c - 'a' + 10);
+            } else {
+                val |= static_cast<uint64_t>(c - 'A' + 10);
+            }
+        }
+        hash_out = val;
+        return true;
+    }
+
+    std::filesystem::path auto_cache_filepath(uint64_t hash) const {
+        const std::string filename = string_format("auto_%016" PRIx64 ".bin", hash);
+        return std::filesystem::u8path(auto_cache.cfg.cache_dir) / filename;
+    }
+
+    uint64_t auto_cache_hash_base() const {
+        uint64_t h = 14695981039346656037ULL;
+        const uint64_t n_params   = static_cast<uint64_t>(llama_model_n_params(model_tgt));
+        const uint64_t model_sz   = static_cast<uint64_t>(llama_model_size(model_tgt));
+        const int32_t  n_embd     = llama_model_n_embd(model_tgt);
+        const int32_t  ftype      = static_cast<int32_t>(llama_model_ftype(model_tgt));
+        const int32_t  n_vocab    = llama_vocab_n_tokens(vocab);
+        const int32_t  n_swa_mod  = llama_model_n_swa(model_tgt);
+        const int32_t  fa_type    = static_cast<int32_t>(params_base.flash_attn_type);
+        const uint8_t  swa_full   = params_base.swa_full ? 1 : 0;
+
+        fnv1a_mix_val(h, n_params);
+        fnv1a_mix_val(h, model_sz);
+        fnv1a_mix_val(h, n_embd);
+        fnv1a_mix_val(h, ftype);
+        fnv1a_mix_val(h, n_vocab);
+        fnv1a_mix_val(h, n_swa_mod);
+        fnv1a_mix_val(h, fa_type);
+        fnv1a_mix_val(h, swa_full);
+        return h;
+    }
+
+    uint64_t auto_cache_hash_tokens(const llama_tokens & tokens, size_t n_tokens) const {
+        uint64_t h = auto_cache_hash_base();
+        for (size_t i = 0; i < n_tokens; ++i) {
+            const int32_t tok = static_cast<int32_t>(tokens[i]);
+            fnv1a_mix_val(h, tok);
+        }
+        return h;
+    }
+
+    std::filesystem::path auto_cache_resolve_config_path(bool & out_exists) const {
+        std::error_code ec;
+        std::filesystem::path exe_cfg;
+        try {
+            exe_cfg = get_server_exec_path().parent_path() / "state_cache.json";
+        } catch (...) {
+        }
+        const std::filesystem::path cwd_cfg = std::filesystem::current_path(ec) / "state_cache.json";
+
+        if (!exe_cfg.empty() && std::filesystem::exists(exe_cfg, ec)) {
+            out_exists = true;
+            return exe_cfg;
+        }
+        if (std::filesystem::exists(cwd_cfg, ec)) {
+            out_exists = true;
+            return cwd_cfg;
+        }
+        out_exists = false;
+        return !exe_cfg.empty() ? exe_cfg : cwd_cfg;
+    }
+
+    void auto_cache_init() {
+        bool exists = false;
+        auto_cache.config_path = auto_cache_resolve_config_path(exists);
+
+        if (!exists && params_base.slot_save_path.empty()) {
+            try {
+                json default_cfg = {
+                    {"enabled",      false},
+                    {"cache_dir",    "H:\\Bonsai_state_cache"},
+                    {"min_tokens",   4096},
+                    {"max_cache_gb", 16.0},
+                };
+                std::ofstream ofs(auto_cache.config_path);
+                if (ofs) {
+                    ofs << default_cfg.dump(2) << "\n";
+                    SRV_INF("auto-state-cache: created default config at '%s'\n", auto_cache.config_path.string().c_str());
+                } else {
+                    SRV_WRN("auto-state-cache: failed to create default config at '%s'\n", auto_cache.config_path.string().c_str());
+                }
+            } catch (const std::exception & e) {
+                SRV_WRN("auto-state-cache: error writing default config: %s\n", e.what());
+            }
+        }
+
+        auto_cache_reload_config();
+    }
+
+    void auto_cache_reload_config() {
+        bool exists = false;
+        const std::filesystem::path cfg_path = auto_cache_resolve_config_path(exists);
+        if (!cfg_path.empty()) {
+            auto_cache.config_path = cfg_path;
+        }
+
+        std::error_code ec;
+        if (!exists) {
+            auto_cache.has_loaded_file = false;
+            if (!params_base.slot_save_path.empty()) {
+                if (!auto_cache.cfg.enabled || auto_cache.cfg.cache_dir != params_base.slot_save_path) {
+                    auto_cache.cfg.enabled   = true;
+                    auto_cache.cfg.cache_dir = params_base.slot_save_path;
+                    auto_cache.disk_hashes.clear();
+                }
+            } else {
+                auto_cache.cfg.enabled = false;
+            }
+            return;
+        }
+
+        const auto mtime = std::filesystem::last_write_time(auto_cache.config_path, ec);
+        if (ec) {
+            return;
+        }
+        const auto fsize = std::filesystem::file_size(auto_cache.config_path, ec);
+        if (ec) {
+            return;
+        }
+
+        if (auto_cache.has_loaded_file && mtime == auto_cache.last_mtime && fsize == auto_cache.last_size) {
+            return;
+        }
+
+        try {
+            std::ifstream ifs(auto_cache.config_path);
+            if (!ifs) {
+                return;
+            }
+            const json j = json::parse(ifs);
+
+            auto_state_cache_config next_cfg;
+            next_cfg.enabled      = json_value(j, "enabled", false);
+            next_cfg.cache_dir    = json_value(j, "cache_dir", std::string("H:\\Bonsai_state_cache"));
+            next_cfg.min_tokens   = std::max<int32_t>(2, json_value(j, "min_tokens", int32_t(4096)));
+            next_cfg.max_cache_gb = json_value(j, "max_cache_gb", 16.0);
+
+            if (next_cfg.cache_dir.empty() && !params_base.slot_save_path.empty()) {
+                next_cfg.cache_dir = params_base.slot_save_path;
+            }
+
+            if (next_cfg.cache_dir != auto_cache.cfg.cache_dir) {
+                auto_cache.disk_hashes.clear();
+            }
+
+            auto_cache.cfg             = std::move(next_cfg);
+            auto_cache.last_mtime      = mtime;
+            auto_cache.last_size       = fsize;
+            auto_cache.has_loaded_file = true;
+
+            SRV_INF("auto-state-cache: config loaded (enabled=%s, cache_dir='%s', min_tokens=%d, max_cache_gb=%.2f)\n",
+                    auto_cache.cfg.enabled ? "true" : "false",
+                    auto_cache.cfg.cache_dir.c_str(),
+                    auto_cache.cfg.min_tokens,
+                    auto_cache.cfg.max_cache_gb);
+        } catch (const std::exception & e) {
+            SRV_WRN("auto-state-cache: failed to parse '%s': %s\n", auto_cache.config_path.string().c_str(), e.what());
+        }
+    }
+
+    void auto_cache_scan_dir() {
+        auto_cache.disk_hashes.clear();
+        if (auto_cache.cfg.cache_dir.empty()) {
+            return;
+        }
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::u8path(auto_cache.cfg.cache_dir);
+        if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
+            return;
+        }
+        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) {
+                break;
+            }
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            uint64_t h = 0;
+            if (parse_auto_cache_filename(entry.path().filename().string(), h)) {
+                auto_cache.disk_hashes.insert(h);
+            }
+        }
+    }
+
+    void auto_cache_evict_lru() {
+        if (auto_cache.cfg.cache_dir.empty() || auto_cache.cfg.max_cache_gb <= 0.0) {
+            return;
+        }
+
+        struct cache_entry {
+            std::filesystem::path path;
+            uint64_t hash = 0;
+            uint64_t size = 0;
+            std::filesystem::file_time_type mtime {};
+        };
+
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::u8path(auto_cache.cfg.cache_dir);
+        if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
+            return;
+        }
+
+        std::vector<cache_entry> entries;
+        uint64_t total_bytes = 0;
+
+        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) {
+                break;
+            }
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            uint64_t h = 0;
+            if (!parse_auto_cache_filename(entry.path().filename().string(), h)) {
+                continue;
+            }
+            const uint64_t fsize = static_cast<uint64_t>(entry.file_size(ec));
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            const auto mtime = entry.last_write_time(ec);
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            total_bytes += fsize;
+            entries.push_back({ entry.path(), h, fsize, mtime });
+        }
+
+        const double max_bytes_d = auto_cache.cfg.max_cache_gb * 1024.0 * 1024.0 * 1024.0;
+        const uint64_t max_bytes = max_bytes_d >= static_cast<double>(UINT64_MAX)
+            ? UINT64_MAX
+            : static_cast<uint64_t>(max_bytes_d);
+
+        if (total_bytes <= max_bytes) {
+            return;
+        }
+
+        std::sort(entries.begin(), entries.end(), [](const cache_entry & a, const cache_entry & b) {
+            return a.mtime < b.mtime;
+        });
+
+        for (const auto & e : entries) {
+            if (total_bytes <= max_bytes) {
+                break;
+            }
+            std::error_code rm_ec;
+            if (std::filesystem::remove(e.path, rm_ec)) {
+                total_bytes -= std::min(total_bytes, e.size);
+                auto_cache.disk_hashes.erase(e.hash);
+                SRV_INF("auto-state-cache: LRU evicted '%s' (%.2f MiB)\n",
+                        e.path.string().c_str(), static_cast<double>(e.size) / (1024.0 * 1024.0));
+            }
+        }
+    }
+
+    void auto_cache_try_restore(server_slot & slot, const server_task & task) {
+        auto_cache_reload_config();
+
+        if (!auto_cache.cfg.enabled || auto_cache.cfg.cache_dir.empty()) {
+            return;
+        }
+        if (slot.is_processing() || task.is_stateless() || task.is_child()) {
+            return;
+        }
+        if (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL) {
+            return;
+        }
+        if (!task.params.cache_prompt || task.tokens.has_mtmd) {
+            return;
+        }
+        if (!llama_get_memory(ctx_tgt) || task.tokens.size() < static_cast<size_t>(auto_cache.cfg.min_tokens)) {
+            return;
+        }
+
+        auto_cache_scan_dir();
+        if (auto_cache.disk_hashes.empty()) {
+            return;
+        }
+
+        const size_t n_tok        = task.tokens.size();
+        const size_t n_cur_prefix = slot.prompt.tokens.get_common_prefix(task.tokens);
+        const size_t min_match    = static_cast<size_t>(auto_cache.cfg.min_tokens - 1);
+        const bool   allow_full_n = !(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                      ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
+
+        size_t   best_len  = 0;
+        uint64_t best_hash = 0;
+        uint64_t h         = auto_cache_hash_base();
+
+        for (size_t i = 0; i < n_tok; ++i) {
+            const int32_t tok = static_cast<int32_t>(task.tokens[i]);
+            fnv1a_mix_val(h, tok);
+
+            const size_t len = i + 1;
+            if (len < min_match || len >= static_cast<size_t>(slot.n_ctx)) {
+                continue;
+            }
+            if (len == n_tok && !allow_full_n) {
+                continue;
+            }
+            if (len > n_cur_prefix && auto_cache.disk_hashes.count(h) > 0) {
+                best_len  = len;
+                best_hash = h;
+            }
+        }
+
+        if (best_len == 0) {
+            return;
+        }
+
+        const std::filesystem::path fpath = auto_cache_filepath(best_hash);
+        const std::string filepath        = fpath.string();
+        const int64_t t_start             = ggml_time_us();
+
+        if (prompt_cache && !slot.prompt.tokens.empty()) {
+            slot.prompt_save(*prompt_cache);
+            prompt_cache->update();
+        }
+
+        slot.prompt_clear();
+        llama_synchronize(ctx_tgt);
+
+        try {
+            auto load_state = [&](llama_tokens & packed_out) -> size_t {
+                size_t n_packed = 0;
+                size_t nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+                if (nread != 0) {
+                    packed_out.resize(std::max<size_t>(1, n_packed));
+                    nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed_out.data(), packed_out.size(), &n_packed);
+                    packed_out.resize(n_packed);
+                }
+                return nread;
+            };
+
+            llama_tokens packed;
+            size_t nread = load_state(packed);
+            if (nread == 0 && params_base.kv_unified) {
+                cache_idle_slots(slot.id);
+                while (try_clear_idle_slots()) {
+                }
+                nread = load_state(packed);
+            }
+            if (nread == 0) {
+                throw std::runtime_error("no available space in KV cache or invalid auto-cache file");
+            }
+
+            server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+            if (restored.size() >= static_cast<size_t>(slot.n_ctx)) {
+                throw std::runtime_error("restored prompt does not fit in the slot context");
+            }
+            if (!restored.validate(ctx_tgt)) {
+                throw std::runtime_error("invalid tokens in auto-cache file");
+            }
+            if (restored.get_common_prefix(task.tokens) != best_len) {
+                throw std::runtime_error("prefix token mismatch (hash collision or corrupt file)");
+            }
+
+            slot.prompt.clear();
+            slot.prompt.tokens = std::move(restored);
+
+            std::error_code ec;
+            std::filesystem::last_write_time(fpath, std::filesystem::file_time_type::clock::now(), ec);
+
+            SLT_INF(slot, "auto-state-cache: restored %zu tokens from '%s' in %.2f ms\n",
+                    slot.prompt.tokens.size(), filepath.c_str(), (ggml_time_us() - t_start) / 1000.0);
+        } catch (const std::exception & err) {
+            slot.prompt_clear();
+            SLT_WRN(slot, "auto-state-cache: failed to restore '%s': %s\n", filepath.c_str(), err.what());
+        }
+    }
+
+    void auto_cache_save(const server_slot & slot) {
+        if (!auto_cache.cfg.enabled || auto_cache.cfg.cache_dir.empty()) {
+            return;
+        }
+        if (slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd) {
+            return;
+        }
+        if (!llama_get_memory(ctx_tgt)) {
+            return;
+        }
+
+        const uint64_t h = auto_cache_hash_tokens(slot.prompt.tokens.get_tokens(), slot.prompt.tokens.size());
+        const std::filesystem::path dir        = std::filesystem::u8path(auto_cache.cfg.cache_dir);
+        const std::filesystem::path final_path = auto_cache_filepath(h);
+        const std::filesystem::path tmp_path   = std::filesystem::u8path(final_path.string() + ".tmp");
+
+        std::error_code ec;
+        if (std::filesystem::exists(final_path, ec)) {
+            std::filesystem::last_write_time(final_path, std::filesystem::file_time_type::clock::now(), ec);
+            auto_cache.disk_hashes.insert(h);
+            return;
+        }
+
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            SLT_WRN(slot, "auto-state-cache: failed to create cache dir '%s': %s\n",
+                    auto_cache.cfg.cache_dir.c_str(), ec.message().c_str());
+            return;
+        }
+
+        std::vector<char> packed;
+        try {
+            packed = slot.prompt.tokens.serialize();
+        } catch (const std::exception & err) {
+            SLT_WRN(slot, "auto-state-cache: failed to serialize tokens: %s\n", err.what());
+            return;
+        }
+        if (packed.size() % sizeof(llama_token) != 0) {
+            SLT_WRN(slot, "%s", "auto-state-cache: invalid serialized token buffer size\n");
+            return;
+        }
+
+        llama_synchronize(ctx_tgt);
+
+        const int64_t t_start = ggml_time_us();
+        const std::string tmp_str = tmp_path.string();
+        const size_t nwrite = llama_state_seq_save_file(
+            ctx_tgt, tmp_str.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (nwrite == 0) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            SLT_WRN(slot, "auto-state-cache: failed to save state to '%s'\n", tmp_str.c_str());
+            return;
+        }
+
+        std::error_code ren_ec;
+        std::filesystem::rename(tmp_path, final_path, ren_ec);
+        if (ren_ec) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            SLT_WRN(slot, "auto-state-cache: failed to finalize '%s': %s\n",
+                    final_path.string().c_str(), ren_ec.message().c_str());
+            return;
+        }
+
+        auto_cache.disk_hashes.insert(h);
+        SLT_INF(slot, "auto-state-cache: saved %zu tokens (%.2f MiB) to '%s' in %.2f ms\n",
+                slot.prompt.tokens.size(),
+                static_cast<double>(nwrite) / (1024.0 * 1024.0),
+                final_path.string().c_str(),
+                (ggml_time_us() - t_start) / 1000.0);
+
+        auto_cache_evict_lru();
+    }
+
     void destroy() {
         spec.reset();
         spec_init.reset();
@@ -1684,6 +2192,8 @@ private:
 
         metrics.init();
 
+        auto_cache_init();
+
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
                 SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
@@ -1946,6 +2456,8 @@ private:
 
                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
             }
+            
+             auto_cache_try_restore(*ret, task);          
         }
 
         return ret;
@@ -4283,6 +4795,22 @@ private:
 
                         slot.prompt.tokens.keep_first(n_past);
 
+                          slot.auto_cache_save_n = 0;
+                        if (auto_cache.cfg.enabled && !auto_cache.cfg.cache_dir.empty() &&
+                                slot.can_split() && !slot.task->is_stateless() && !slot.task->is_child() &&
+                                (slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL) &&
+                                slot.task->params.cache_prompt && !slot.task->tokens.has_mtmd &&
+                                llama_get_memory(ctx_tgt) != nullptr &&
+                                slot.task->n_tokens() >= auto_cache.cfg.min_tokens) {
+                            const size_t n_tok     = static_cast<size_t>(slot.task->n_tokens());
+                            const size_t last_user = static_cast<size_t>(slot.task->params.message_spans.last_user_message_pos());
+                            if (last_user >= static_cast<size_t>(auto_cache.cfg.min_tokens) && last_user < n_tok) {
+                                slot.auto_cache_save_n = last_user;
+                            } else if (n_tok > 1) {
+                                slot.auto_cache_save_n = n_tok - 1;
+                            }
+                        }
+                      
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
@@ -4312,6 +4840,14 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     slot.mem.seq_rm(slot.id, p0, -1);
+
+                    if (slot.auto_cache_save_n > 0 &&
+                            static_cast<size_t>(slot.prompt.n_tokens()) >= slot.auto_cache_save_n &&
+                            static_cast<size_t>(slot.prompt.n_tokens()) < static_cast<size_t>(slot.task->n_tokens()) &&
+                            !slot.prompt.tokens.has_mtmd) {
+                        auto_cache_save(slot);
+                        slot.auto_cache_save_n = 0;
+                    }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
@@ -4456,6 +4992,10 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        if (slot.auto_cache_save_n > 0 && static_cast<size_t>(slot.prompt.n_tokens()) == slot.auto_cache_save_n) {
+                            break;
+                        }
+                        
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -5071,6 +5611,18 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+ 
+        if (off + n_batch_tokens == batch.size()) {
+            iterate(slots, [&](server_slot & slot) {
+                if (slot.is_processing() &&
+                        slot.state == SLOT_STATE_PROCESSING_PROMPT &&
+                        slot.auto_cache_save_n > 0 &&
+                        static_cast<size_t>(slot.prompt.n_tokens()) == slot.auto_cache_save_n) {
+                    auto_cache_save(slot);
+                    slot.auto_cache_save_n = 0;
+                }
+            });
+        }       
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
