@@ -71,6 +71,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool hybrid_kv_compress;
+    int32_t draft_attn_every;
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
 
