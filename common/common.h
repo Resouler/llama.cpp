@@ -398,6 +398,7 @@ struct common_params_speculative {
 
     double synth_len = -1.0;
     std::vector<double> synth_rates;
+    int32_t draft_attn_every = -1; // -1 = disabled, 0 = skip all attn layers, N > 0 = keep every N-th attn layer
 
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
@@ -410,7 +411,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     bool has_dft() const {
-        return !draft.mparams.empty();
+        return !draft.mparams.empty() || draft_attn_every >= 0;
     }
 
     bool has_synth() const {
