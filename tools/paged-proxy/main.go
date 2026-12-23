@@ -171,7 +171,7 @@ func extractText(content interface{}) string {
 }
 
 func separateDocAndQuestion(raw string, pageChars int) (string, string) {
-	norm := strings.TrimSpace(strings.ReplaceAll(raw, "\(\r\\)n", "\n"))
+	norm := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
 	if norm == "" {
 		return "", "Summarize and extract the key details from this document."
 	}
