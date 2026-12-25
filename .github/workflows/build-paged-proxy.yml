@@ -8,7 +8,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build paged_proxy.exe
-        run: go build -ldflags="-s -w" -o paged_proxy.exe tools/paged-proxy/main.go
+        working-directory: tools/paged-proxy
+        run: go build -ldflags="-s -w" -o ../../paged_proxy.exe .
       - name: Upload paged_proxy.exe
         uses: actions/upload-artifact@v4
         with:
