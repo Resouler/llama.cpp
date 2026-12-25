@@ -188,7 +188,7 @@ func defaultConfig() ProxyConfig {
 			LoopBreaker: LoopBreakerConfig{
 				Enabled:               true,
 				MaxIdenticalToolCalls: 2,
-				NgramRepeatThreshold:  4,
+				NgramRepeatThreshold:  3,
 			},
 		},
 	}

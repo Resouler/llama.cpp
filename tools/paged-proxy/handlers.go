@@ -773,7 +773,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Co
 							thinkWords = thinkWords[len(thinkWords)-256:]
 						}
 						thresh := cfg.AgentMode.NudgeRepeatThreshold
-						if cfg.V3Part2.LoopBreaker.Enabled && cfg.V3Part2.LoopBreaker.NgramRepeatThreshold > thresh {
+						if cfg.V3Part2.LoopBreaker.Enabled && cfg.V3Part2.LoopBreaker.NgramRepeatThreshold > 0 && cfg.V3Part2.LoopBreaker.NgramRepeatThreshold < thresh {
 							thresh = cfg.V3Part2.LoopBreaker.NgramRepeatThreshold
 						}
 						looped := detectNgramLoop(thinkWords, cfg.AgentMode.NudgeNgramSize, thresh)
