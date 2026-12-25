@@ -3,33 +3,38 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>paged_proxy v3 — Bonsai-27B Cockpit</title>
+<title>paged_proxy v3 — Part 2 KV Cockpit</title>
 <style>
   :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --good:#3fb950; --warn:#d29922; --bad:#f85149; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--bg); color:var(--fg); padding:20px; }
-  .wrap { max-width:1100px; margin:0 auto; }
-  header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:18px; gap:12px; flex-wrap:wrap; }
+  .wrap { max-width:1160px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:16px; gap:12px; flex-wrap:wrap; }
   h1 { font-size:18px; margin:0; }
   .pill { padding:4px 10px; border-radius:999px; font-size:12px; border:1px solid var(--border); background:var(--card); }
   .pill.busy { border-color:var(--warn); color:var(--warn); }
   .pill.idle { border-color:var(--good); color:var(--good); }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; margin-bottom:18px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:12px; margin-bottom:16px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; }
   .label { font-size:11px; color:var(--muted); text-transform:uppercase; margin-bottom:6px; }
-  .val { font-size:22px; font-weight:700; }
-  .bar-bg { height:10px; background:#090c10; border-radius:5px; overflow:hidden; margin-top:8px; border:1px solid var(--border); }
+  .val { font-size:20px; font-weight:700; }
+  .sub { font-size:11px; color:var(--muted); margin-top:6px; line-height:1.45; }
+  .bar-bg { height:10px; background:#090c10; border-radius:5px; overflow:hidden; margin-top:8px; border:1px solid var(--border); display:flex; }
   .bar-fill { height:100%; background:var(--accent); transition:width .3s ease; }
+  .bar-fill.pin { background:#8957e5; }
+  .bar-fill.hot { background:#3fb950; }
+  .bar-fill.cold { background:#58a6ff; }
   .bar-fill.warn { background:var(--warn); }
-  .controls { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:18px; }
-  button { background:#21262d; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px 14px; cursor:pointer; font-family:inherit; font-size:13px; }
+  .controls { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
+  button { background:#21262d; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:7px 12px; cursor:pointer; font-family:inherit; font-size:12px; }
   button:hover { border-color:var(--accent); }
   button.primary { background:#1f6feb; border-color:#388bfd; }
+  button.danger { border-color:var(--bad); color:#ffa198; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
-  th,td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+  th,td { text-align:left; padding:7px; border-bottom:1px solid var(--border); }
   th { color:var(--muted); font-weight:600; }
-  textarea { width:100%; min-height:200px; background:#090c10; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:10px; font-family:inherit; font-size:12px; }
-  footer { margin-top:24px; padding-top:14px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; color:var(--muted); font-size:12px; flex-wrap:wrap; gap:10px; }
+  textarea { width:100%; min-height:190px; background:#090c10; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:10px; font-family:inherit; font-size:12px; }
+  footer { margin-top:22px; padding-top:12px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; color:var(--muted); font-size:12px; flex-wrap:wrap; gap:10px; }
   a { color:var(--accent); text-decoration:none; }
   a:hover { text-decoration:underline; }
 </style>
@@ -37,51 +42,60 @@
 <body>
 <div class="wrap">
   <header>
-    <h1>paged_proxy v3 — Dual-Mode KV Cockpit</h1>
-    <div>
+    <h1>paged_proxy v3 (Part 2) — 262K Paged KV Cockpit</h1>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <span id="modePill" class="pill idle">mode: idle</span>
       <span id="gpuPill" class="pill idle">GPU: IDLE</span>
+      <span id="qPill" class="pill">Queue: 0</span>
     </div>
   </header>
 
   <div class="controls">
     <button class="primary" onclick="triggerNudge()">[L] Nudge &lt;think&gt; Loop</button>
+    <button onclick="saveCheckpoint()">Save Checkpoint</button>
+    <button onclick="rewindLatest()">Rewind (0.24s)</button>
     <button onclick="prebake()">Pre-bake Workspace</button>
-    <button onclick="refreshAll()">Refresh Now</button>
+    <button class="danger" id="sleepBtn" onclick="toggleSleep()">Sleep GPU (Free 8 GB VRAM)</button>
+    <button onclick="window.location='/v1/debug-bundle'">Download Debug Bundle (.zip)</button>
     <span id="toast" style="font-size:12px;color:var(--muted);align-self:center;"></span>
   </div>
 
   <div class="grid">
     <div class="card">
-      <div class="label">8K Attention Window (Sinks + Sliding)</div>
-      <div class="val" id="attVal">0 / 8192 tok</div>
+      <div class="label">16K VRAM Fill Gauge</div>
+      <div class="val" id="attVal">0 / 16384 tok (0%)</div>
       <div class="bar-bg"><div id="attBar" class="bar-fill" style="width:0%"></div></div>
-      <div style="font-size:11px;color:var(--muted);margin-top:6px;" id="attSub">Sinks: 0 chars | Window: 0 chars</div>
+      <div class="sub" id="attSub">Page 0: 0 tok | Window: 0 chars</div>
     </div>
     <div class="card">
-      <div class="label">262K Virtual KV Pool</div>
+      <div class="label">262K Virtual Page Map</div>
       <div class="val" id="virtVal">0 / 262144 tok</div>
-      <div class="bar-bg"><div id="virtBar" class="bar-fill" style="width:0%"></div></div>
-      <div style="font-size:11px;color:var(--muted);margin-top:6px;" id="virtSub">Pages tracked: 0</div>
+      <div class="bar-bg">
+        <div id="mapPin" class="bar-fill pin" style="width:0%"></div>
+        <div id="mapHot" class="bar-fill hot" style="width:0%"></div>
+        <div id="mapCold" class="bar-fill cold" style="width:0%"></div>
+      </div>
+      <div class="sub" id="virtSub">Page 0 (Pinned) | Hot RAM | Cold Gzip Disk</div>
     </div>
     <div class="card">
-      <div class="label">Requests &amp; Safeguards</div>
-      <div class="val" id="reqVal">0 MR / 0 AG</div>
-      <div style="font-size:11px;color:var(--muted);margin-top:8px;" id="guardSub">Nudges: 0 | WriteGuards: 0 | SymbolBounces: 0</div>
+      <div class="label">Last-Turn X-Ray</div>
+      <div class="val" id="xrayRule">idle</div>
+      <div class="sub" id="xraySub">Pinned: 0 | Recalled: 0 | Chat: 0 | Pruned MCP: 0 | ThinkCap: 0</div>
     </div>
     <div class="card">
-      <div class="label">Oracle Lifelines &amp; Pre-bake</div>
-      <div class="val" id="oraVal">20 / 20 left</div>
-      <div style="font-size:11px;color:var(--muted);margin-top:8px;" id="preSub">Pre-baked pages: 0 | Uptime: 0s</div>
+      <div class="label">Lifetime GPU Savings (stats.json)</div>
+      <div class="val" id="lifeVal">0 tok served</div>
+      <div class="sub" id="lifeSub">Prefill Saved: 0.0s | Avg: 0.0 tok/s | Nudges: 0 | Oracle: 20/20</div>
     </div>
   </div>
 
-  <div class="card" style="margin-bottom:18px;">
-    <div class="label">Virtual KV Pages (262K Pool)</div>
+  <div class="card" style="margin-bottom:16px;">
+    <div class="label">Virtual KV Pages &amp; Named Checkpoints</div>
     <table>
-      <thead><tr><th>ID</th><th>Label</th><th>Chars</th><th>Est Tok</th><th>Slot</th><th>Hits</th><th>Action</th></tr></thead>
-      <tbody id="pagesBody"><tr><td colspan="7" style="color:var(--muted)">No virtual pages tracked yet.</td></tr></tbody>
+      <thead><tr><th>ID</th><th>Label</th><th>Tier</th><th>Est Tok</th><th>Hits</th><th>Action</th></tr></thead>
+      <tbody id="pagesBody"><tr><td colspan="6" style="color:var(--muted)">No virtual pages tracked yet.</td></tr></tbody>
     </table>
+    <div class="sub" id="ckptList" style="margin-top:10px;">Checkpoints: none</div>
   </div>
 
   <div class="card">
@@ -93,92 +107,104 @@
   </div>
 
   <footer>
-    <span>MASTERMIND v10 · Ternary-Bonsai-2.5-27B · 8,192-Cell Pascal Runtime</span>
+    <span>MASTERMIND v10 · Ternary-Bonsai-2.5-27B · 262K Paged KV on 8 GB Pascal</span>
     <a id="supportLink" href="https://resouler.github.io" target="_blank" rel="noopener noreferrer">Turtle Me a Coffee 🐢☕</a>
   </footer>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
+let sleeping = false;
+let latestCkpt = '';
 function toast(msg) { $('toast').textContent = msg; setTimeout(() => { if ($('toast').textContent === msg) $('toast').textContent = ''; }, 3000); }
 
 async function fetchStatus() {
   const r = await fetch('/v1/status');
   const s = await r.json();
+  sleeping = !!s.gpu_sleeping;
   $('modePill').textContent = 'mode: ' + s.active_mode;
-  $('gpuPill').textContent = s.gpu_busy ? 'GPU: BUSY' : 'GPU: IDLE';
+  $('gpuPill').textContent = sleeping ? 'GPU: SLEEPING' : (s.gpu_busy ? 'GPU: BUSY' : 'GPU: IDLE');
   $('gpuPill').className = 'pill ' + (s.gpu_busy ? 'busy' : 'idle');
+  $('qPill').textContent = 'Queue: ' + (s.queue_depth || 0);
+  $('sleepBtn').textContent = sleeping ? 'Wake GPU' : 'Sleep GPU (Free 8 GB VRAM)';
 
-  const attMax = s.attention_window_tokens || 8192;
+  const attMax = s.attention_window_tokens || 16384;
   const attPct = Math.min(100, Math.round((s.est_attention_tokens / attMax) * 100));
-  $('attVal').textContent = `${s.est_attention_tokens} / ${attMax} tok`;
+  $('attVal').textContent = `${s.est_attention_tokens} / ${attMax} tok (${attPct}%)`;
   $('attBar').style.width = attPct + '%';
-  $('attBar').className = 'bar-fill' + (attPct > 85 ? ' warn' : '');
-  $('attSub').textContent = `Sinks: ${s.current_sink_chars} chars | Window: ${s.current_sliding_window_chars} chars`;
+  $('attBar').className = 'bar-fill' + (attPct >= 75 ? ' warn' : '');
+  $('attSub').textContent = `Page 0: ${s.page0_tokens || 0} tok | Sinks: ${s.current_sink_chars}c | Window: ${s.current_sliding_window_chars}c`;
 
-  const vMax = s.max_virtual_tokens || 262144;
-  const vPct = Math.min(100, Math.round((s.virtual_tokens_used / vMax) * 100));
-  $('virtVal').textContent = `${s.virtual_tokens_used} / ${vMax} tok`;
-  $('virtBar').style.width = vPct + '%';
-  $('virtSub').textContent = `Pages tracked: ${s.virtual_pages_count}`;
+  const x = s.last_turn_xray || {};
+  $('xrayRule').textContent = x.policy_rule || 'idle';
+  $('xraySub').textContent = `Pinned: ${x.pinned_prefix_tokens||0} | Recalled: ${x.recalled_context_tokens||0} | Chat: ${x.active_chat_tokens||0} | Pruned MCP: ${x.pruned_schema_tokens||0} | ThinkCap: ${x.thinking_cap_applied||0}`;
 
-  $('reqVal').textContent = `${s.requests_map_reduce} MR / ${s.requests_agent} AG`;
-  $('guardSub').textContent = `Nudges: ${s.nudge_events_triggered} | WriteGuards: ${s.full_write_guards_triggered} | SymbolBounces: ${s.symbol_crosscheck_bounces}`;
-  $('oraVal').textContent = `${s.oracle_quota.remaining} / ${s.oracle_quota.limit} left`;
-  $('preSub').textContent = `Pre-baked pages: ${s.prebake_cache_warmed_pages} | Uptime: ${s.uptime_seconds}s`;
+  const ls = s.lifetime_stats || {};
+  $('lifeVal').textContent = `${ls.tokens_served || 0} tok served`;
+  $('lifeSub').textContent = `Prefill Saved: ${(ls.prefill_sec_saved||0).toFixed(1)}s | Avg: ${(ls.avg_tok_per_sec||0).toFixed(1)} tok/s | Nudges: ${s.nudge_events_triggered} | Oracle: ${s.oracle_quota.remaining}/${s.oracle_quota.limit}`;
+
+  const cks = s.checkpoints || [];
+  latestCkpt = cks.length ? cks[0].name : '';
+  $('ckptList').textContent = cks.length ? 'Checkpoints: ' + cks.map(c => `${c.name} (${c.tokens} tok)`).join(', ') : 'Checkpoints: none';
   if (s.support_url) $('supportLink').href = s.support_url;
 }
 
 async function fetchPages() {
   const r = await fetch('/v1/pages');
   const d = await r.json();
+  const pages = d.pages || [];
+  const vMax = d.max_virtual_tokens || 262144;
+  $('virtVal').textContent = `${d.virtual_tokens_used || 0} / ${vMax} tok`;
+
+  let pinT = 0, hotT = 0, coldT = 0;
+  for (const p of pages) {
+    if (p.tier === 'pinned') pinT += p.est_tokens;
+    else if (p.tier === 'hot_ram') hotT += p.est_tokens;
+    else coldT += p.est_tokens;
+  }
+  $('mapPin').style.width = Math.min(100, (pinT / vMax) * 100) + '%';
+  $('mapHot').style.width = Math.min(100, (hotT / vMax) * 100) + '%';
+  $('mapCold').style.width = Math.min(100, (coldT / vMax) * 100) + '%';
+  $('virtSub').textContent = `Pinned: ${pinT}t | Hot RAM: ${hotT}t | Cold Gzip: ${coldT}t`;
+
   const tbody = $('pagesBody');
-  if (!d.pages || d.pages.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">No virtual pages tracked yet.</td></tr>';
+  if (!pages.length) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No virtual pages tracked yet.</td></tr>';
     return;
   }
-  tbody.innerHTML = d.pages.map(p => `<tr>
-    <td>${p.id}</td><td>${p.label}</td><td>${p.chars}</td><td>${p.est_tokens}</td><td>${p.slot_id}</td><td>${p.hits}</td>
-    <td><button onclick="evictPage('${p.id}')">Evict</button></td>
+  tbody.innerHTML = pages.map(p => `<tr>
+    <td>${p.id}</td><td>${p.label}</td><td>${p.tier}</td><td>${p.est_tokens}</td><td>${p.hits}</td>
+    <td>${p.pinned ? 'pinned' : `<button onclick="evictPage('${p.id}')">Evict</button>`}</td>
   </tr>`).join('');
 }
 
-async function loadConfig() {
-  const r = await fetch('/v1/config');
-  const c = await r.json();
-  $('cfgBox').value = JSON.stringify(c, null, 2);
-}
-
+async function loadConfig() { const r = await fetch('/v1/config'); $('cfgBox').value = JSON.stringify(await r.json(), null, 2); }
 async function saveConfig() {
   try {
-    const parsed = JSON.parse($('cfgBox').value);
-    const r = await fetch('/v1/config', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(parsed) });
+    const r = await fetch('/v1/config', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(JSON.parse($('cfgBox').value)) });
     if (!r.ok) throw new Error(await r.text());
-    toast('Config saved & hot-reloaded.');
-    refreshAll();
+    toast('Config saved & hot-reloaded.'); refreshAll();
   } catch (e) { toast('Config error: ' + e.message); }
 }
-
-async function triggerNudge() {
-  await fetch('/nudge', { method:'POST' });
-  toast('Pinball Nudge armed for active stream.');
+async function triggerNudge() { await fetch('/nudge', { method:'POST' }); toast('Pinball Nudge armed.'); }
+async function prebake() { await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'prebake'}) }); toast('Workspace pre-baked.'); fetchPages(); }
+async function evictPage(id) { await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'evict', id}) }); fetchPages(); }
+async function saveCheckpoint() {
+  const name = prompt('Checkpoint name:', 'ckpt_' + Math.floor(Date.now()/1000));
+  if (!name) return;
+  await fetch('/v1/checkpoints', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'save', name}) });
+  toast('Saved checkpoint ' + name); fetchStatus();
 }
-
-async function prebake() {
-  await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'prebake'}) });
-  toast('Workspace pre-bake executed.');
-  fetchPages();
+async function rewindLatest() {
+  if (!latestCkpt) { toast('No checkpoints saved.'); return; }
+  await fetch('/v1/checkpoints', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'rewind', name:latestCkpt}) });
+  toast('Rewound to ' + latestCkpt);
 }
-
-async function evictPage(id) {
-  await fetch('/v1/pages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'evict', id}) });
-  toast('Evicted page ' + id);
-  fetchPages();
+async function toggleSleep() {
+  await fetch(sleeping ? '/v1/wake' : '/v1/sleep', { method:'POST' });
+  toast(sleeping ? 'GPU woken.' : 'GPU sleeping.'); fetchStatus();
 }
-
 function refreshAll() { fetchStatus(); fetchPages(); }
-loadConfig();
-refreshAll();
-setInterval(refreshAll, 2000);
+loadConfig(); refreshAll(); setInterval(refreshAll, 2000);
 </script>
 </body>
 </html>

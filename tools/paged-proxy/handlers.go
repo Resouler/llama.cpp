@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -27,10 +26,73 @@ type OracleQuota struct {
 	Used int    `json:"used"`
 }
 
+type FIFOQueue struct {
+	mu      sync.Mutex
+	waiters []chan struct{}
+	active  bool
+	depth   atomic.Int64
+}
+
+func (q *FIFOQueue) Acquire(ctx context.Context) bool {
+	q.mu.Lock()
+	if !q.active && len(q.waiters) == 0 {
+		q.active = true
+		q.mu.Unlock()
+		return true
+	}
+	ch := make(chan struct{}, 1)
+	q.waiters = append(q.waiters, ch)
+	q.depth.Store(int64(len(q.waiters)))
+	q.mu.Unlock()
+
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		q.mu.Lock()
+		removed := false
+		for i, w := range q.waiters {
+			if w == ch {
+				q.waiters = append(q.waiters[:i], q.waiters[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		q.depth.Store(int64(len(q.waiters)))
+		q.mu.Unlock()
+		if !removed {
+			select {
+			case <-ch:
+				q.Release()
+			default:
+			}
+		}
+		return false
+	}
+}
+
+func (q *FIFOQueue) Release() {
+	q.mu.Lock()
+	if len(q.waiters) > 0 {
+		next := q.waiters[0]
+		q.waiters = q.waiters[1:]
+		q.depth.Store(int64(len(q.waiters)))
+		q.mu.Unlock()
+		next <- struct{}{}
+		return
+	}
+	q.active = false
+	q.depth.Store(0)
+	q.mu.Unlock()
+}
+
 type ProxyServer struct {
 	cfgStore        *ConfigStore
 	pm              *PageManager
-	gpuSem          chan struct{}
+	stats           *StatsStore
+	wd              *Watchdog
+	fifo            *FIFOQueue
+	loopBreaker     *LoopBreaker
 	gpuBusy         atomic.Bool
 	activeMode      atomic.Value
 	lastGPUActivity atomic.Int64
@@ -40,14 +102,19 @@ type ProxyServer struct {
 	reqAgent        atomic.Uint64
 	nudgeCount      atomic.Uint64
 	oracleMu        sync.Mutex
+	xrayMu          sync.RWMutex
+	lastXRay        TurnXRay
 }
 
-func NewProxyServer(cs *ConfigStore, pm *PageManager) *ProxyServer {
+func NewProxyServer(cs *ConfigStore, pm *PageManager, ss *StatsStore, wd *Watchdog) *ProxyServer {
 	s := &ProxyServer{
-		cfgStore:  cs,
-		pm:        pm,
-		gpuSem:    make(chan struct{}, 1),
-		startTime: time.Now(),
+		cfgStore:    cs,
+		pm:          pm,
+		stats:       ss,
+		wd:          wd,
+		fifo:        &FIFOQueue{},
+		loopBreaker: NewLoopBreaker(),
+		startTime:   time.Now(),
 	}
 	s.activeMode.Store("idle")
 	s.lastGPUActivity.Store(time.Now().UnixNano())
@@ -61,7 +128,12 @@ func (s *ProxyServer) Routes() http.Handler {
 	mux.HandleFunc("/stats", s.handleStatus)
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/pages", s.handlePages)
+	mux.HandleFunc("/v1/checkpoints", s.handleCheckpoints)
 	mux.HandleFunc("/v1/config", s.handleConfig)
+	mux.HandleFunc("/v1/messages", s.handleAnthropicMessages)
+	mux.HandleFunc("/v1/sleep", s.handleSleep)
+	mux.HandleFunc("/v1/wake", s.handleWake)
+	mux.HandleFunc("/v1/debug-bundle", s.handleDebugBundle)
 	mux.HandleFunc("/nudge", s.handleNudge)
 	return mux
 }
@@ -75,7 +147,7 @@ func (s *ProxyServer) StartIdlePrebaker(ctx context.Context) {
 			return
 		case <-ticker.C:
 			cfg := s.cfgStore.Get()
-			if s.gpuBusy.Load() {
+			if s.gpuBusy.Load() || s.wd.IsSleeping() {
 				continue
 			}
 			idleFor := time.Since(time.Unix(0, s.lastGPUActivity.Load()))
@@ -115,6 +187,56 @@ func loadLessonsText(cfg ProxyConfig) string {
 	return txt
 }
 
+func (s *ProxyServer) buildStatusMap() map[string]interface{} {
+	cfg := s.cfgStore.Get()
+	pages, virtToks, page0Toks := s.pm.ListPages()
+	s.oracleMu.Lock()
+	quota, rem := s.loadOracleQuota(cfg)
+	s.oracleMu.Unlock()
+
+	sinkChars := s.pm.lastSinkChars.Load()
+	winChars := s.pm.lastWindowChars.Load()
+	estAttToks := EstimateTokens(strings.Repeat("x", int(sinkChars+winChars)))
+
+	s.xrayMu.RLock()
+	xray := s.lastXRay
+	s.xrayMu.RUnlock()
+
+	return map[string]interface{}{
+		"uptime_seconds":               int(time.Since(s.startTime).Seconds()),
+		"active_mode":                  s.activeMode.Load(),
+		"gpu_busy":                     s.gpuBusy.Load(),
+		"gpu_sleeping":                 s.wd.IsSleeping(),
+		"queue_depth":                  s.fifo.depth.Load(),
+		"passthrough_mode":             cfg.V3Part2.PassthroughMode,
+		"requests_map_reduce":          s.reqMapReduce.Load(),
+		"requests_agent":               s.reqAgent.Load(),
+		"current_sink_chars":           sinkChars,
+		"current_sliding_window_chars": winChars,
+		"est_attention_tokens":         estAttToks,
+		"attention_window_tokens":      cfg.AttentionWindowTokens,
+		"page0_tokens":                 page0Toks,
+		"virtual_tokens_used":          virtToks,
+		"max_virtual_tokens":           cfg.MaxVirtualTokens,
+		"virtual_pages_count":          len(pages),
+		"nudge_events_triggered":       s.nudgeCount.Load(),
+		"full_write_guards_triggered":  s.pm.fullWriteGuards.Load(),
+		"symbol_crosscheck_bounces":    s.pm.symbolBounces.Load(),
+		"prebake_cache_warmed_pages":   s.pm.prebakeCount.Load(),
+		"watchdog_restarts":            s.wd.restarts.Load(),
+		"support_url":                  cfg.SupportURL,
+		"last_turn_xray":               xray,
+		"lifetime_stats":               s.stats.Get(),
+		"checkpoints":                  s.pm.ListCheckpoints(),
+		"oracle_quota": map[string]interface{}{
+			"date":      quota.Date,
+			"used":      quota.Used,
+			"limit":     cfg.SimulacrumOracle.DailyLimit,
+			"remaining": rem,
+		},
+	}
+}
+
 func (s *ProxyServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 	html := embeddedDashboardHTML
@@ -130,55 +252,24 @@ func (s *ProxyServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 func (s *ProxyServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 	beHealthy := false
-	client := &http.Client{Timeout: 2 * time.Second}
-	if resp, err := client.Get(cfg.Backend + "/health"); err == nil {
-		resp.Body.Close()
-		beHealthy = resp.StatusCode < 500
+	if !s.wd.IsSleeping() {
+		client := &http.Client{Timeout: 2 * time.Second}
+		if resp, err := client.Get(cfg.Backend + "/health"); err == nil {
+			resp.Body.Close()
+			beHealthy = resp.StatusCode < 500
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":          "ok",
 		"active_mode":     s.activeMode.Load(),
 		"backend_healthy": beHealthy,
 		"gpu_busy":        s.gpuBusy.Load(),
+		"gpu_sleeping":    s.wd.IsSleeping(),
 	})
 }
 
 func (s *ProxyServer) handleStatus(w http.ResponseWriter, r *http.Request) {
-	cfg := s.cfgStore.Get()
-	pages, virtToks := s.pm.ListPages()
-	s.oracleMu.Lock()
-	quota, rem := s.loadOracleQuota(cfg)
-	s.oracleMu.Unlock()
-
-	sinkChars := s.pm.lastSinkChars.Load()
-	winChars := s.pm.lastWindowChars.Load()
-	estAttToks := EstimateTokens(strings.Repeat("x", int(sinkChars+winChars)))
-
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"uptime_seconds":               int(time.Since(s.startTime).Seconds()),
-		"active_mode":                  s.activeMode.Load(),
-		"gpu_busy":                     s.gpuBusy.Load(),
-		"requests_map_reduce":          s.reqMapReduce.Load(),
-		"requests_agent":               s.reqAgent.Load(),
-		"current_sink_chars":           sinkChars,
-		"current_sliding_window_chars": winChars,
-		"est_attention_tokens":         estAttToks,
-		"attention_window_tokens":      cfg.AttentionWindowTokens,
-		"virtual_tokens_used":          virtToks,
-		"max_virtual_tokens":           cfg.MaxVirtualTokens,
-		"virtual_pages_count":          len(pages),
-		"nudge_events_triggered":       s.nudgeCount.Load(),
-		"full_write_guards_triggered":  s.pm.fullWriteGuards.Load(),
-		"symbol_crosscheck_bounces":    s.pm.symbolBounces.Load(),
-		"prebake_cache_warmed_pages":   s.pm.prebakeCount.Load(),
-		"support_url":                  cfg.SupportURL,
-		"oracle_quota": map[string]interface{}{
-			"date":      quota.Date,
-			"used":      quota.Used,
-			"limit":     cfg.SimulacrumOracle.DailyLimit,
-			"remaining": rem,
-		},
-	})
+	writeJSON(w, http.StatusOK, s.buildStatusMap())
 }
 
 func (s *ProxyServer) handlePages(w http.ResponseWriter, r *http.Request) {
@@ -197,18 +288,61 @@ func (s *ProxyServer) handlePages(w http.ResponseWriter, r *http.Request) {
 			ok := s.pm.EvictPage(body.ID, cfg.Backend)
 			writeJSON(w, http.StatusOK, map[string]interface{}{"evicted": ok, "id": body.ID})
 			return
+		case "restore":
+			_, tier, err := s.pm.RestorePageData(body.ID, cfg.Backend)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"restored": true, "id": body.ID, "tier": tier})
+			return
 		case "prebake":
 			s.pm.PrebakeWorkspace(cfg)
 			writeJSON(w, http.StatusOK, map[string]interface{}{"prebaked": true})
 			return
 		}
 	}
-	pages, virtToks := s.pm.ListPages()
+	pages, virtToks, page0Toks := s.pm.ListPages()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"virtual_tokens_used": virtToks,
 		"max_virtual_tokens":  cfg.MaxVirtualTokens,
+		"page0_tokens":        page0Toks,
 		"pages":               pages,
 	})
+}
+
+func (s *ProxyServer) handleCheckpoints(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"checkpoints": s.pm.ListCheckpoints()})
+		return
+	}
+	if r.Method == http.MethodPost {
+		var body struct {
+			Action string `json:"action"`
+			Name   string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(body.Name) == "" {
+			body.Name = fmt.Sprintf("ckpt_%d", time.Now().Unix())
+		}
+		if body.Action == "rewind" {
+			ck, ok := s.pm.RewindCheckpoint(body.Name, cfg.Backend)
+			if !ok {
+				http.Error(w, "checkpoint not found", http.StatusNotFound)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"rewound": true, "checkpoint": ck})
+			return
+		}
+		ck := s.pm.SaveCheckpoint(body.Name, cfg.Backend)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"saved": true, "checkpoint": ck})
+		return
+	}
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }
 
 func (s *ProxyServer) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +366,25 @@ func (s *ProxyServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }
 
+func (s *ProxyServer) handleSleep(w http.ResponseWriter, r *http.Request) {
+	s.wd.SleepGPU("manual_dashboard")
+	writeJSON(w, http.StatusOK, map[string]interface{}{"gpu_sleeping": true})
+}
+
+func (s *ProxyServer) handleWake(w http.ResponseWriter, r *http.Request) {
+	if err := s.wd.EnsureAwake(r.Context()); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"gpu_sleeping": false})
+}
+
+func (s *ProxyServer) handleDebugBundle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="paged_proxy_debug_bundle.zip"`)
+	_ = s.wd.WriteDebugBundleZip(w, s.buildStatusMap())
+}
+
 func (s *ProxyServer) handleNudge(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -251,6 +404,18 @@ func (s *ProxyServer) handleRootOrProxy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	cfg := s.cfgStore.Get()
+	// Speculative cold-page prefetch when client probes /v1/models.
+	if r.URL.Path == "/v1/models" && r.Method == http.MethodGet {
+		go func() {
+			pages, _, _ := s.pm.ListPages()
+			for i := len(pages) - 1; i >= 0; i-- {
+				if pages[i].Tier == "cold_disk" {
+					_, _, _ = s.pm.RestorePageData(pages[i].ID, cfg.Backend)
+					break
+				}
+			}
+		}()
+	}
 	target, err := url.Parse(cfg.Backend)
 	if err != nil {
 		http.Error(w, "invalid backend URL", http.StatusInternalServerError)
@@ -281,7 +446,7 @@ func injectVirtualPagedScanTool(generic map[string]interface{}) {
 		"type": "function",
 		"function": map[string]interface{}{
 			"name":        "paged_scan_file",
-			"description": "Scan a large file page-by-page using verbatim map-reduce extraction without overflowing the 8K attention window.",
+			"description": "Scan a large file page-by-page using verbatim map-reduce extraction without overflowing the active attention window.",
 			"parameters": map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -312,6 +477,11 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 	}
 	r.Body.Close()
 
+	if cfg.V3Part2.PassthroughMode {
+		s.forwardRaw(w, r, cfg.Backend, bodyBytes)
+		return
+	}
+
 	var generic map[string]interface{}
 	var parsed ChatRequest
 	if json.Unmarshal(bodyBytes, &generic) != nil || json.Unmarshal(bodyBytes, &parsed) != nil || len(parsed.Messages) == 0 {
@@ -324,14 +494,24 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Single-flight GPU semaphore protects llama-server KV checkpoints.
-	s.gpuSem <- struct{}{}
+	if err := s.wd.EnsureAwake(r.Context()); err != nil {
+		http.Error(w, "wake failed: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
+	// FIFO multi-client queue with instant client-disconnect cancellation.
+	if !s.fifo.Acquire(r.Context()) {
+		http.Error(w, "request cancelled while queued", http.StatusRequestTimeout)
+		return
+	}
 	s.gpuBusy.Store(true)
+	turnStart := time.Now()
 	defer func() {
 		s.gpuBusy.Store(false)
 		s.activeMode.Store("idle")
 		s.lastGPUActivity.Store(time.Now().UnixNano())
-		<-s.gpuSem
+		s.wd.TouchActivity()
+		s.fifo.Release()
 	}()
 
 	forceMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Proxy-Mode")))
@@ -340,16 +520,16 @@ func (s *ProxyServer) handleChatCompletions(w http.ResponseWriter, r *http.Reque
 	if isAgent {
 		s.activeMode.Store("agent")
 		s.reqAgent.Add(1)
-		s.handleAgentChat(w, r, cfg, generic, parsed)
+		s.handleAgentChat(w, r, cfg, generic, parsed, turnStart)
 		return
 	}
 
 	s.activeMode.Store("map_reduce")
 	s.reqMapReduce.Add(1)
-	s.handleMapReduceChat(w, r, cfg, generic, parsed)
+	s.handleMapReduceChat(w, r, cfg, generic, parsed, turnStart)
 }
 
-func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, generic map[string]interface{}, parsed ChatRequest) {
+func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
 	pinnedSys := extractPinnedSystem(parsed.Messages, cfg.MaxPinnedChars)
 	effPageChars := effectivePageBudget(cfg.PageChars, len(pinnedSys))
 	if msgs, ok := generic["messages"].([]interface{}); ok {
@@ -385,23 +565,57 @@ func (s *ProxyServer) handleMapReduceChat(w http.ResponseWriter, r *http.Request
 		generic["max_tokens"] = cfg.MaxTokens
 	}
 	out, _ := json.Marshal(generic)
+	s.stats.Record(uint64(len(out)/3), 0.25, 64, time.Since(turnStart).Seconds(), 0, false, false, false)
 	s.forwardRaw(w, r, cfg.Backend, out)
 }
 
-func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, generic map[string]interface{}, parsed ChatRequest) {
+func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, generic map[string]interface{}, parsed ChatRequest, turnStart time.Time) {
 	if cfg.AgentMode.ExposePagedScanTool {
 		injectVirtualPagedScanTool(generic)
 	}
+	prunedSchemaToks := ApplySemanticSchemaDiet(generic, cfg)
+
 	s.oracleMu.Lock()
 	_, rem := s.loadOracleQuota(cfg)
 	s.oracleMu.Unlock()
 	lessons := loadLessonsText(cfg)
-	_, _, hasRecentErr := s.pm.CompactAgentMessages(generic, cfg, rem, cfg.SimulacrumOracle.DailyLimit, lessons)
+	sinkChars, winChars, hasRecentErr, _ := s.pm.CompactAgentMessages(generic, cfg, rem, cfg.SimulacrumOracle.DailyLimit, lessons)
 
-	thinkBudget := cfg.AgentMode.RoutineThinkBudget
-	if hasRecentErr {
-		thinkBudget = cfg.AgentMode.DebugThinkBudget
+	// Cross-Page Associative BM25 Recall across archived/evicted pages.
+	lastUserPrompt := extractText(parsed.Messages[len(parsed.Messages)-1].Content)
+	recalledToks := 0
+	if match, ok := s.pm.ScoreBM25Recall(lastUserPrompt, cfg); ok {
+		recalledToks = match.Tokens
+		if msgs, ok := generic["messages"].([]interface{}); ok && len(msgs) > 1 {
+			recallMsg := map[string]interface{}{"role": "system", "content": match.Snippet}
+			updated := append([]interface{}{msgs[0], recallMsg}, msgs[1:]...)
+			generic["messages"] = updated
+		}
 	}
+
+	attMax := cfg.AttentionWindowTokens
+	if attMax <= 0 {
+		attMax = 16384
+	}
+	sinkToks := EstimateTokens(strings.Repeat("x", sinkChars))
+	winToks := EstimateTokens(strings.Repeat("x", winChars))
+	fillRatio := float64(sinkToks+winToks+recalledToks) / float64(attMax)
+
+	thinkBudget, rotated, policyRule := ApplyThinkingAndRotationPolicy(generic, fillRatio, isComplexPrompt(lastUserPrompt), hasRecentErr, cfg, s.pm)
+
+	s.xrayMu.Lock()
+	s.lastXRay = TurnXRay{
+		PinnedPrefixTokens:    sinkToks,
+		RecalledContextTokens: recalledToks,
+		ActiveChatTokens:      winToks,
+		PrunedSchemaTokens:    prunedSchemaToks,
+		ThinkingCapApplied:    thinkBudget,
+		FillRatio:             fillRatio,
+		RotatedPage:           rotated,
+		PolicyRule:            policyRule,
+	}
+	s.xrayMu.Unlock()
+
 	kwargs, _ := generic["chat_template_kwargs"].(map[string]interface{})
 	if kwargs == nil {
 		kwargs = make(map[string]interface{})
@@ -415,16 +629,22 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 	}
 
 	if parsed.Stream {
-		s.streamAgentWithNudge(w, cfg, generic, parsed.Model)
+		broke := s.streamAgentWithNudge(w, r.Context(), cfg, generic, parsed.Model)
+		s.stats.Record(uint64(sinkToks+winToks+recalledToks), 0.24, 64, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, broke)
 		return
 	}
 
-	// Non-streaming agent turn with local paged_scan_file interception & tool guards.
 	pinnedSys := extractPinnedSystem(parsed.Messages, cfg.MaxPinnedChars)
 	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
 	for round := 0; round < 3; round++ {
 		payload, _ := json.Marshal(generic)
-		resp, err := client.Post(cfg.Backend+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
+		req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, cfg.Backend+"/v1/chat/completions", bytes.NewReader(payload))
+		if reqErr != nil {
+			http.Error(w, reqErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -450,6 +670,13 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 				generic["messages"] = msgs
 				continue
 			}
+			if cfg.V3Part2.LoopBreaker.Enabled {
+				if tripped, msg := s.loopBreaker.RecordAndCheckToolCall(tName, tArgs, cfg.V3Part2.LoopBreaker.MaxIdenticalToolCalls); tripped {
+					s.stats.Record(uint64(sinkToks+winToks), 0.24, 16, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, true)
+					s.writeShortCircuitResponse(w, parsed, msg)
+					return
+				}
+			}
 			if blocked, reason := s.pm.CheckFullWriteGuard(tName, tArgs, cfg.MaxFullWriteLines); blocked {
 				s.writeShortCircuitResponse(w, parsed, reason)
 				return
@@ -460,6 +687,7 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 			}
 		}
 
+		s.stats.Record(uint64(sinkToks+winToks+recalledToks), 0.24, 64, time.Since(turnStart).Seconds(), uint64(prunedSchemaToks), recalledToks > 0, rotated, false)
 		for k, vv := range resp.Header {
 			for _, v := range vv {
 				w.Header().Add(k, v)
@@ -471,7 +699,7 @@ func (s *ProxyServer) handleAgentChat(w http.ResponseWriter, r *http.Request, cf
 	}
 }
 
-func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, cfg ProxyConfig, generic map[string]interface{}, model string) {
+func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, ctx context.Context, cfg ProxyConfig, generic map[string]interface{}, model string) bool {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -481,8 +709,12 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, cfg ProxyConfi
 	pivotCue := "\nWait—step back and check a completely different assumption before continuing:\n"
 	accumulated := ""
 	var thinkWords []string
+	nudged := false
 
 	for pass := 0; pass < 3; pass++ {
+		if ctx.Err() != nil {
+			return nudged
+		}
 		if pass > 0 {
 			msgs, _ := generic["messages"].([]interface{})
 			generic["messages"] = append(msgs, map[string]interface{}{"role": "assistant", "content": accumulated + pivotCue})
@@ -493,9 +725,16 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, cfg ProxyConfi
 		}
 
 		payload, _ := json.Marshal(generic)
-		resp, err := client.Post(cfg.Backend+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, cfg.Backend+"/v1/chat/completions", bytes.NewReader(payload))
+		if reqErr != nil {
+			break
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
 		if err != nil {
-			emitSSEDelta(w, flusher, model, fmt.Sprintf("\n[paged-proxy stream error: %v]", err))
+			if ctx.Err() == nil {
+				emitSSEDelta(w, flusher, model, fmt.Sprintf("\n[paged-proxy stream error: %v]", err))
+			}
 			break
 		}
 
@@ -512,7 +751,7 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, cfg ProxyConfi
 					if flusher != nil {
 						flusher.Flush()
 					}
-					return
+					return nudged
 				}
 				if strings.HasPrefix(trimmed, "data: ") {
 					chunkStr := strings.TrimPrefix(trimmed, "data: ")
@@ -533,7 +772,11 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, cfg ProxyConfi
 						if len(thinkWords) > 256 {
 							thinkWords = thinkWords[len(thinkWords)-256:]
 						}
-						looped := detectNgramLoop(thinkWords, cfg.AgentMode.NudgeNgramSize, cfg.AgentMode.NudgeRepeatThreshold)
+						thresh := cfg.AgentMode.NudgeRepeatThreshold
+						if cfg.V3Part2.LoopBreaker.Enabled && cfg.V3Part2.LoopBreaker.NgramRepeatThreshold > thresh {
+							thresh = cfg.V3Part2.LoopBreaker.NgramRepeatThreshold
+						}
+						looped := detectNgramLoop(thinkWords, cfg.AgentMode.NudgeNgramSize, thresh)
 						if (looped || s.nudgeFlag.Swap(false)) && (strings.Contains(deltaTxt, "\n") || strings.Contains(deltaTxt, ".")) {
 							_, _ = io.WriteString(w, line+"\n")
 							if flusher != nil {
@@ -559,12 +802,14 @@ func (s *ProxyServer) streamAgentWithNudge(w http.ResponseWriter, cfg ProxyConfi
 		if !needNudge {
 			break
 		}
+		nudged = true
 		s.nudgeCount.Add(1)
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}
+	return nudged
 }
 
 func extractSSEDelta(jsonChunk string) (string, bool) {
@@ -651,59 +896,4 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func runBuiltInSelfTest() error {
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
-			writeJSON(w, 200, map[string]string{"status": "ok"})
-			return
-		}
-		var req ChatRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		txt := extractText(req.Messages[len(req.Messages)-1].Content)
-		if strings.Contains(txt, "=== PAGE [") {
-			if !strings.Contains(txt, "Location: Page ") {
-				http.Error(w, "missing Location tail", 400)
-				return
-			}
-			ans := "NONE"
-			if strings.Contains(txt, "TARGET_FN") {
-				ans = "func TARGET_FN() {}"
-			}
-			writeJSON(w, 200, map[string]interface{}{"choices": []map[string]interface{}{{"message": map[string]string{"content": ans}}}})
-			return
-		}
-		writeJSON(w, 200, map[string]interface{}{"choices": []map[string]interface{}{{"message": map[string]string{"content": "OK: " + txt}}}})
-	}))
-	defer mock.Close()
-
-	cfg := defaultConfig()
-	cfg.Backend = mock.URL
-	cfg.PageChars = 400
-	cfg.OverlapChars = 50
-	cs := &ConfigStore{cfg: cfg}
-	pm := NewPageManager()
-	srv := NewProxyServer(cs, pm)
-	proxy := httptest.NewServer(srv.Routes())
-	defer proxy.Close()
-
-	bigDoc := strings.Repeat("filler line here\n", 30) + "func TARGET_FN() {}\n" + strings.Repeat("more text\n", 20)
-	payload, _ := json.Marshal(map[string]interface{}{
-		"model":    "bonsai",
-		"messages": []map[string]string{{"role": "user", "content": bigDoc + "\n\nFind TARGET_FN"}},
-	})
-	resp, err := http.Post(proxy.URL+"/v1/chat/completions", "application/json", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(raw), "TARGET_FN") {
-		return fmt.Errorf("map_reduce did not preserve TARGET_FN extract: %s", string(raw))
-	}
-	if !detectNgramLoop(strings.Fields(strings.Repeat("a b c d e f g h ", 3)), 8, 3) {
-		return fmt.Errorf("n-gram loop detector failed")
-	}
-	return nil
 }

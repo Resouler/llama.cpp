@@ -38,6 +38,49 @@ type OracleConfig struct {
 	DatasetFile      string `json:"dataset_file"`
 }
 
+type BM25RecallConfig struct {
+	Enabled            bool    `json:"enabled"`
+	MaxInjectedTokens  int     `json:"max_injected_tokens"`
+	MinScore           float64 `json:"min_score"`
+	AutoSwapOnHighMatch bool   `json:"auto_swap_on_high_match"`
+}
+
+type ThinkingPolicyConfig struct {
+	Mode                       string  `json:"mode"`
+	LowFillThreshold           float64 `json:"low_fill_threshold"`
+	HighFillThinkingCap        int     `json:"high_fill_thinking_cap"`
+	NormalThinkingBudget       int     `json:"normal_thinking_budget"`
+	RotatePageOnComplexHighFill bool   `json:"rotate_page_on_complex_high_fill"`
+}
+
+type SchemaDietConfig struct {
+	Enabled         bool     `json:"enabled"`
+	MaxToolsPerTurn int      `json:"max_tools_per_turn"`
+	AlwaysKeepTools []string `json:"always_keep_tools"`
+}
+
+type LoopBreakerConfig struct {
+	Enabled               bool `json:"enabled"`
+	MaxIdenticalToolCalls int  `json:"max_identical_tool_calls"`
+	NgramRepeatThreshold  int  `json:"ngram_repeat_threshold"`
+}
+
+type V3Part2Config struct {
+	PinnedPage0          bool                 `json:"pinned_page0"`
+	HotRAMPages          int                  `json:"hot_ram_pages"`
+	ColdDiskCompress     bool                 `json:"cold_disk_zstd"`
+	PagesDir             string               `json:"pages_dir"`
+	StatsFile            string               `json:"stats_file"`
+	PassthroughMode      bool                 `json:"passthrough_mode"`
+	ServerExe            string               `json:"server_exe"`
+	ServerArgs           []string             `json:"server_args"`
+	IdleVRAMSleepMinutes int                  `json:"idle_vram_sleep_minutes"`
+	BM25CrossPageRecall  BM25RecallConfig     `json:"bm25_cross_page_recall"`
+	ThinkingPolicy       ThinkingPolicyConfig `json:"thinking_policy"`
+	SemanticSchemaDiet   SchemaDietConfig     `json:"semantic_schema_diet"`
+	LoopBreaker          LoopBreakerConfig    `json:"loop_breaker"`
+}
+
 type ProxyConfig struct {
 	Listen                string          `json:"listen"`
 	Backend               string          `json:"backend"`
@@ -63,6 +106,7 @@ type ProxyConfig struct {
 	DashboardFile         string          `json:"dashboard_file"`
 	AgentMode             AgentModeConfig `json:"agent_mode"`
 	SimulacrumOracle      OracleConfig    `json:"simulacrum_oracle"`
+	V3Part2               V3Part2Config   `json:"v3_part2"`
 }
 
 func defaultConfig() ProxyConfig {
@@ -84,7 +128,7 @@ func defaultConfig() ProxyConfig {
 			"If this page contains nothing relevant to the Question, reply with exactly: NONE",
 		MergePromptPrefix:     "Verbatim extracts found across the document (reproduce exact code/text faithfully without omitting lines):",
 		MaxVirtualTokens:      262144,
-		AttentionWindowTokens: 8192,
+		AttentionWindowTokens: 16384,
 		AttentionSinksTokens:  2048,
 		MaxFullWriteLines:     150,
 		IdlePrebakeSeconds:    15,
@@ -115,6 +159,37 @@ func defaultConfig() ProxyConfig {
 			LessonsFile:      "LESSONS.md",
 			MaxLessonsChars:  2400,
 			DatasetFile:      "rsi_dataset.jsonl",
+		},
+		V3Part2: V3Part2Config{
+			PinnedPage0:          true,
+			HotRAMPages:          2,
+			ColdDiskCompress:     true,
+			PagesDir:             "pages",
+			StatsFile:            "stats.json",
+			PassthroughMode:      false,
+			IdleVRAMSleepMinutes: 15,
+			BM25CrossPageRecall: BM25RecallConfig{
+				Enabled:           true,
+				MaxInjectedTokens: 300,
+				MinScore:          2.5,
+			},
+			ThinkingPolicy: ThinkingPolicyConfig{
+				Mode:                        "rule_based",
+				LowFillThreshold:            0.75,
+				HighFillThinkingCap:         256,
+				NormalThinkingBudget:        2048,
+				RotatePageOnComplexHighFill: true,
+			},
+			SemanticSchemaDiet: SchemaDietConfig{
+				Enabled:         true,
+				MaxToolsPerTurn: 6,
+				AlwaysKeepTools: []string{"read_file", "write_to_file", "replace_in_file", "execute_command", "paged_scan_file"},
+			},
+			LoopBreaker: LoopBreakerConfig{
+				Enabled:               true,
+				MaxIdenticalToolCalls: 2,
+				NgramRepeatThreshold:  4,
+			},
 		},
 	}
 }
@@ -200,8 +275,35 @@ func normalizeConfig(cfg ProxyConfig) ProxyConfig {
 	if cfg.AgentMode.NudgeRepeatThreshold <= 1 {
 		cfg.AgentMode.NudgeRepeatThreshold = def.AgentMode.NudgeRepeatThreshold
 	}
-	if cfg.AgentMode.MaxSelfHealRetries <= 0 {
-		cfg.AgentMode.MaxSelfHealRetries = def.AgentMode.MaxSelfHealRetries
+	if cfg.V3Part2.HotRAMPages <= 0 {
+		cfg.V3Part2.HotRAMPages = def.V3Part2.HotRAMPages
+	}
+	if strings.TrimSpace(cfg.V3Part2.PagesDir) == "" {
+		cfg.V3Part2.PagesDir = def.V3Part2.PagesDir
+	}
+	if strings.TrimSpace(cfg.V3Part2.StatsFile) == "" {
+		cfg.V3Part2.StatsFile = def.V3Part2.StatsFile
+	}
+	if cfg.V3Part2.BM25CrossPageRecall.MaxInjectedTokens <= 0 {
+		cfg.V3Part2.BM25CrossPageRecall.MaxInjectedTokens = def.V3Part2.BM25CrossPageRecall.MaxInjectedTokens
+	}
+	if cfg.V3Part2.ThinkingPolicy.LowFillThreshold <= 0 || cfg.V3Part2.ThinkingPolicy.LowFillThreshold >= 1 {
+		cfg.V3Part2.ThinkingPolicy.LowFillThreshold = def.V3Part2.ThinkingPolicy.LowFillThreshold
+	}
+	if cfg.V3Part2.ThinkingPolicy.HighFillThinkingCap <= 0 {
+		cfg.V3Part2.ThinkingPolicy.HighFillThinkingCap = def.V3Part2.ThinkingPolicy.HighFillThinkingCap
+	}
+	if cfg.V3Part2.ThinkingPolicy.NormalThinkingBudget <= 0 {
+		cfg.V3Part2.ThinkingPolicy.NormalThinkingBudget = def.V3Part2.ThinkingPolicy.NormalThinkingBudget
+	}
+	if cfg.V3Part2.SemanticSchemaDiet.MaxToolsPerTurn <= 0 {
+		cfg.V3Part2.SemanticSchemaDiet.MaxToolsPerTurn = def.V3Part2.SemanticSchemaDiet.MaxToolsPerTurn
+	}
+	if cfg.V3Part2.LoopBreaker.MaxIdenticalToolCalls <= 0 {
+		cfg.V3Part2.LoopBreaker.MaxIdenticalToolCalls = def.V3Part2.LoopBreaker.MaxIdenticalToolCalls
+	}
+	if cfg.V3Part2.LoopBreaker.NgramRepeatThreshold <= 1 {
+		cfg.V3Part2.LoopBreaker.NgramRepeatThreshold = def.V3Part2.LoopBreaker.NgramRepeatThreshold
 	}
 	if cfg.SimulacrumOracle.DailyLimit <= 0 {
 		cfg.SimulacrumOracle.DailyLimit = def.SimulacrumOracle.DailyLimit
@@ -341,4 +443,64 @@ func (cs *ConfigStore) reloadLocked(createIfMissing bool) {
 	if info, sErr := os.Stat(cs.path); sErr == nil {
 		cs.lastMod = info.ModTime()
 	}
+}
+
+type LifetimeStats struct {
+	TokensServed       uint64  `json:"tokens_served"`
+	PrefillSecSaved    float64 `json:"prefill_sec_saved"`
+	TotalGenTokens     uint64  `json:"total_gen_tokens"`
+	TotalGenSeconds    float64 `json:"total_gen_seconds"`
+	AvgTokPerSec       float64 `json:"avg_tok_per_sec"`
+	PageRotations      uint64  `json:"page_rotations"`
+	SchemaTokensPruned uint64  `json:"schema_tokens_pruned"`
+	BM25Recalls        uint64  `json:"bm25_recalls"`
+	LoopBreaks         uint64  `json:"loop_breaks"`
+}
+
+type StatsStore struct {
+	mu    sync.Mutex
+	path  string
+	stats LifetimeStats
+}
+
+func NewStatsStore(path string) *StatsStore {
+	if strings.TrimSpace(path) == "" {
+		path = "stats.json"
+	}
+	ss := &StatsStore{path: path}
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &ss.stats)
+	}
+	return ss
+}
+
+func (ss *StatsStore) Record(tokens uint64, prefillSavedSec float64, genToks uint64, genSec float64, prunedSchema uint64, recalled bool, rotated bool, loopBroke bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	ss.stats.TokensServed += tokens
+	ss.stats.PrefillSecSaved += prefillSavedSec
+	ss.stats.TotalGenTokens += genToks
+	ss.stats.TotalGenSeconds += genSec
+	if ss.stats.TotalGenSeconds > 0 {
+		ss.stats.AvgTokPerSec = float64(ss.stats.TotalGenTokens) / ss.stats.TotalGenSeconds
+	}
+	ss.stats.SchemaTokensPruned += prunedSchema
+	if recalled {
+		ss.stats.BM25Recalls++
+	}
+	if rotated {
+		ss.stats.PageRotations++
+	}
+	if loopBroke {
+		ss.stats.LoopBreaks++
+	}
+	if raw, err := json.MarshalIndent(ss.stats, "", "  "); err == nil {
+		_ = os.WriteFile(ss.path, raw, 0644)
+	}
+}
+
+func (ss *StatsStore) Get() LifetimeStats {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.stats
 }

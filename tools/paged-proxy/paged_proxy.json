@@ -15,7 +15,7 @@
   "page_prompt_prefix": "Keep thinking brief. Output ONLY exact verbatim lines, functions, or facts from this page that answer the Question below.\nIf this page contains nothing relevant to the Question, reply with exactly: NONE",
   "merge_prompt_prefix": "Verbatim extracts found across the document (reproduce exact code/text faithfully without omitting lines):",
   "max_virtual_tokens": 262144,
-  "attention_window_tokens": 8192,
+  "attention_window_tokens": 16384,
   "attention_sinks_tokens": 2048,
   "max_full_write_lines": 150,
   "idle_prebake_seconds": 15,
@@ -46,5 +46,39 @@
     "lessons_file": "LESSONS.md",
     "max_lessons_chars": 2400,
     "dataset_file": "rsi_dataset.jsonl"
+  },
+  "v3_part2": {
+    "pinned_page0": true,
+    "hot_ram_pages": 2,
+    "cold_disk_zstd": true,
+    "pages_dir": "pages",
+    "stats_file": "stats.json",
+    "passthrough_mode": false,
+    "server_exe": "",
+    "server_args": [],
+    "idle_vram_sleep_minutes": 15,
+    "bm25_cross_page_recall": {
+      "enabled": true,
+      "max_injected_tokens": 300,
+      "min_score": 2.5,
+      "auto_swap_on_high_match": false
+    },
+    "thinking_policy": {
+      "mode": "rule_based",
+      "low_fill_threshold": 0.75,
+      "high_fill_thinking_cap": 256,
+      "normal_thinking_budget": 2048,
+      "rotate_page_on_complex_high_fill": true
+    },
+    "semantic_schema_diet": {
+      "enabled": true,
+      "max_tools_per_turn": 6,
+      "always_keep_tools": ["read_file", "write_to_file", "replace_in_file", "execute_command", "paged_scan_file"]
+    },
+    "loop_breaker": {
+      "enabled": true,
+      "max_identical_tool_calls": 2,
+      "ngram_repeat_threshold": 4
+    }
   }
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -404,7 +405,7 @@ func sweepPagesConcurrent(cfg ProxyConfig, pm *PageManager, model, pinnedSys str
 	results := make([]string, len(targetIndices))
 	if len(backends) == 1 {
 		for pos, idx := range targetIndices {
-			pm.RegisterPage(fmt.Sprintf("page_%d/%d", idx+1, len(allPages)), allPages[idx], 0, false, cfg.MaxVirtualTokens, backends[0])
+			pm.RegisterPage(fmt.Sprintf("page_%d/%d", idx+1, len(allPages)), allPages[idx], 0, false, cfg)
 			results[pos] = queryPage(cfg, backends[0], model, pinnedSys, idx+1, len(allPages), allPages[idx], question)
 		}
 	} else {
@@ -416,7 +417,7 @@ func sweepPagesConcurrent(cfg ProxyConfig, pm *PageManager, model, pinnedSys str
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				pm.RegisterPage(fmt.Sprintf("page_%d/%d", pageIdx+1, len(allPages)), allPages[pageIdx], p%len(backends), false, cfg.MaxVirtualTokens, be)
+				pm.RegisterPage(fmt.Sprintf("page_%d/%d", pageIdx+1, len(allPages)), allPages[pageIdx], p%len(backends), false, cfg)
 				results[p] = queryPage(cfg, be, model, pinnedSys, pageIdx+1, len(allPages), allPages[pageIdx], question)
 			}(pos, idx, backends[pos%len(backends)])
 		}
@@ -438,26 +439,46 @@ func sweepPagesConcurrent(cfg ProxyConfig, pm *PageManager, model, pinnedSys str
 	return hits, totalLen
 }
 
-// --- 262k Virtual KV Page Manager & 8K Attention Window Compactor ---
+// --- Part 2: Page 0 Pinning, Two-Tier Hot RAM + Gzip Cold Disk, Checkpoints ---
 
 type VirtualPage struct {
-	ID        string    `json:"id"`
-	Hash      string    `json:"hash"`
-	Label     string    `json:"label"`
-	Chars     int       `json:"chars"`
-	EstTokens int       `json:"est_tokens"`
-	SlotID    int       `json:"slot_id"`
-	Resident  bool      `json:"resident"`
-	Pinned    bool      `json:"pinned"`
-	Hits      uint64    `json:"hits"`
-	LastUsed  time.Time `json:"last_used"`
+	ID             string    `json:"id"`
+	Hash           string    `json:"hash"`
+	Label          string    `json:"label"`
+	Chars          int       `json:"chars"`
+	EstTokens      int       `json:"est_tokens"`
+	PrefixTokens   int       `json:"prefix_tokens"`
+	SlotID         int       `json:"slot_id"`
+	Tier           string    `json:"tier"` // pinned | hot_ram | cold_disk | evicted
+	ColdPath       string    `json:"cold_path,omitempty"`
+	Pinned         bool      `json:"pinned"`
+	Hits           uint64    `json:"hits"`
+	LastUsed       time.Time `json:"last_used"`
+	RollingSummary string    `json:"rolling_summary,omitempty"`
+	FilePaths      []string  `json:"file_paths,omitempty"`
+	Identifiers    []string  `json:"identifiers,omitempty"`
+	rawData        []byte
+}
+
+type KVCheckpoint struct {
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	PageID    string    `json:"page_id"`
+	Tokens    int       `json:"tokens"`
+	SlotFile  string    `json:"slot_file"`
 }
 
 type PageManager struct {
 	mu                 sync.RWMutex
+	pagesDir           string
 	pages              map[string]*VirtualPage
 	order              []string
+	page0ID            string
+	page0Hash          string
+	page0Tokens        int
+	activePageID       string
 	symbols            map[string][]string
+	checkpoints        map[string]KVCheckpoint
 	totalVirtualTokens int
 	lastSinkChars      atomic.Int64
 	lastWindowChars    atomic.Int64
@@ -466,10 +487,16 @@ type PageManager struct {
 	symbolBounces      atomic.Uint64
 }
 
-func NewPageManager() *PageManager {
+func NewPageManager(pagesDir string) *PageManager {
+	if strings.TrimSpace(pagesDir) == "" {
+		pagesDir = "pages"
+	}
+	_ = os.MkdirAll(pagesDir, 0755)
 	return &PageManager{
-		pages:   make(map[string]*VirtualPage),
-		symbols: make(map[string][]string),
+		pagesDir:    pagesDir,
+		pages:       make(map[string]*VirtualPage),
+		symbols:     make(map[string][]string),
+		checkpoints: make(map[string]KVCheckpoint),
 	}
 }
 
@@ -480,50 +507,143 @@ func EstimateTokens(text string) int {
 	return int(math.Ceil(float64(len(text)) / 3.2))
 }
 
-func (pm *PageManager) RegisterPage(label, content string, slotID int, pinned bool, maxVirtualTokens int, backend string) VirtualPage {
+func (pm *PageManager) EnsurePage0(prefixText string, cfg ProxyConfig) (int, bool) {
+	sum := sha256.Sum256([]byte(prefixText))
+	h := hex.EncodeToString(sum[:])
+	toks := EstimateTokens(prefixText)
+
+	pm.mu.Lock()
+	if pm.page0Hash == h && pm.page0ID != "" {
+		if p0, ok := pm.pages[pm.page0ID]; ok {
+			p0.Hits++
+			p0.LastUsed = time.Now()
+		}
+		pm.mu.Unlock()
+		return toks, false
+	}
+	if pm.page0ID != "" {
+		if old, ok := pm.pages[pm.page0ID]; ok {
+			pm.totalVirtualTokens -= old.EstTokens
+			delete(pm.pages, pm.page0ID)
+		}
+	}
+	id := "page0_" + h[:8]
+	p0 := &VirtualPage{
+		ID:             id,
+		Hash:           h,
+		Label:          "Page 0 (Pinned Prefix)",
+		Chars:          len(prefixText),
+		EstTokens:      toks,
+		SlotID:         0,
+		Tier:           "pinned",
+		Pinned:         true,
+		Hits:           1,
+		LastUsed:       time.Now(),
+		RollingSummary: "Pinned system instructions and workspace symbol ledger",
+		rawData:        []byte(prefixText),
+	}
+	pm.pages[id] = p0
+	pm.page0ID = id
+	pm.page0Hash = h
+	pm.page0Tokens = toks
+	pm.totalVirtualTokens += toks
+	found := false
+	for _, oid := range pm.order {
+		if oid == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		pm.order = append([]string{id}, pm.order...)
+	}
+	pm.mu.Unlock()
+
+	go bestEffortSlotAction(cfg.Backend, 0, "save", id)
+	return toks, true
+}
+
+func (pm *PageManager) RegisterPage(label, content string, slotID int, pinned bool, cfg ProxyConfig) VirtualPage {
 	sum := sha256.Sum256([]byte(content))
 	tag := hex.EncodeToString(sum[:8])
 	tokens := EstimateTokens(content)
+	files := pathLineRegex.FindAllString(content, 12)
+	idents := extractIdentifiers(content, 20)
+	summary := content
+	if len(summary) > 240 {
+		summary = summary[:240]
+	}
 
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
 	if existing, ok := pm.pages[tag]; ok {
 		existing.Hits++
 		existing.LastUsed = time.Now()
-		existing.Resident = true
-		if pinned {
-			existing.Pinned = true
+		if existing.Tier == "cold_disk" || existing.Tier == "evicted" {
+			existing.Tier = "hot_ram"
+			existing.rawData = []byte(content)
 		}
-		return *existing
+		pm.activePageID = tag
+		res := *existing
+		pm.mu.Unlock()
+		return res
 	}
 
 	vp := &VirtualPage{
-		ID:        tag,
-		Hash:      hex.EncodeToString(sum[:]),
-		Label:     label,
-		Chars:     len(content),
-		EstTokens: tokens,
-		SlotID:    slotID,
-		Resident:  true,
-		Pinned:    pinned,
-		Hits:      1,
-		LastUsed:  time.Now(),
+		ID:             tag,
+		Hash:           hex.EncodeToString(sum[:]),
+		Label:          label,
+		Chars:          len(content),
+		EstTokens:      tokens,
+		PrefixTokens:   pm.page0Tokens,
+		SlotID:         slotID,
+		Tier:           "hot_ram",
+		Pinned:         pinned,
+		Hits:           1,
+		LastUsed:       time.Now(),
+		RollingSummary: summary,
+		FilePaths:      files,
+		Identifiers:    idents,
+		rawData:        []byte(content),
 	}
 	pm.pages[tag] = vp
 	pm.order = append(pm.order, tag)
+	pm.activePageID = tag
 	pm.totalVirtualTokens += tokens
 
-	// Auto-compact oldest unpinned virtual pages if exceeding 262k budget.
-	for pm.totalVirtualTokens > maxVirtualTokens && len(pm.order) > 1 {
+	// Enforce Hot RAM ring buffer -> async gzip cold tiering.
+	var toCompress []*VirtualPage
+	hotCount := 0
+	for _, id := range pm.order {
+		if p, ok := pm.pages[id]; ok && !p.Pinned && p.Tier == "hot_ram" {
+			hotCount++
+		}
+	}
+	for hotCount > cfg.V3Part2.HotRAMPages {
+		demoted := false
+		for _, id := range pm.order {
+			if p, ok := pm.pages[id]; ok && !p.Pinned && p.Tier == "hot_ram" && id != tag {
+				p.Tier = "cold_disk"
+				p.ColdPath = filepath.Join(pm.pagesDir, "page_"+p.ID+".bin.gz")
+				toCompress = append(toCompress, p)
+				hotCount--
+				demoted = true
+				break
+			}
+		}
+		if !demoted {
+			break
+		}
+	}
+
+	// Evict oldest pages beyond 262k pool limit.
+	for pm.totalVirtualTokens > cfg.MaxVirtualTokens && len(pm.order) > 1 {
 		evicted := false
 		for i, id := range pm.order {
 			if cand, ok := pm.pages[id]; ok && !cand.Pinned && id != tag {
 				pm.totalVirtualTokens -= cand.EstTokens
-				cand.Resident = false
 				delete(pm.pages, id)
 				pm.order = append(pm.order[:i], pm.order[i+1:]...)
-				go bestEffortSlotAction(backend, cand.SlotID, "erase", cand.ID)
+				go bestEffortSlotAction(cfg.Backend, cand.SlotID, "erase", cand.ID)
 				evicted = true
 				break
 			}
@@ -532,10 +652,101 @@ func (pm *PageManager) RegisterPage(label, content string, slotID int, pinned bo
 			break
 		}
 	}
-	return *vp
+	res := *vp
+	pm.mu.Unlock()
+
+	for _, p := range toCompress {
+		rawCopy := append([]byte(nil), p.rawData...)
+		coldPath := p.ColdPath
+		id := p.ID
+		compressFn := func() {
+			if cfg.V3Part2.ColdDiskCompress {
+				_ = writeGzipPage(coldPath, rawCopy)
+			} else {
+				_ = os.WriteFile(coldPath, rawCopy, 0644)
+			}
+			pm.mu.Lock()
+			if cur, ok := pm.pages[id]; ok && cur.Tier == "cold_disk" {
+				cur.rawData = nil
+			}
+			pm.mu.Unlock()
+		}
+		go compressFn()
+	}
+	return res
 }
 
-func (pm *PageManager) ListPages() ([]VirtualPage, int) {
+func writeGzipPage(path string, data []byte) error {
+	_ = os.MkdirAll(filepath.Dir(path), 0755)
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	gw := gzip.NewWriter(f)
+	_, wErr := gw.Write(data)
+	cErr := gw.Close()
+	fErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	if cErr != nil {
+		return cErr
+	}
+	return fErr
+}
+
+func readGzipPage(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	return io.ReadAll(gr)
+}
+
+func (pm *PageManager) RestorePageData(id, backend string) ([]byte, string, error) {
+	pm.mu.RLock()
+	vp, ok := pm.pages[id]
+	if !ok {
+		pm.mu.RUnlock()
+		return nil, "", fmt.Errorf("page %s not found", id)
+	}
+	if len(vp.rawData) > 0 {
+		cp := append([]byte(nil), vp.rawData...)
+		tier := vp.Tier
+		pm.mu.RUnlock()
+		return cp, tier, nil
+	}
+	coldPath := vp.ColdPath
+	slotID := vp.SlotID
+	pm.mu.RUnlock()
+
+	data, err := readGzipPage(coldPath)
+	if err != nil {
+		data, err = os.ReadFile(coldPath)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	pm.mu.Lock()
+	if cur, ok := pm.pages[id]; ok {
+		cur.rawData = data
+		cur.Tier = "hot_ram"
+		cur.Hits++
+		cur.LastUsed = time.Now()
+		pm.activePageID = id
+	}
+	pm.mu.Unlock()
+	go bestEffortSlotAction(backend, slotID, "restore", id)
+	return data, "cold_disk_restored", nil
+}
+
+func (pm *PageManager) ListPages() ([]VirtualPage, int, int) {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	out := make([]VirtualPage, 0, len(pm.order))
@@ -544,14 +755,14 @@ func (pm *PageManager) ListPages() ([]VirtualPage, int) {
 			out = append(out, *vp)
 		}
 	}
-	return out, pm.totalVirtualTokens
+	return out, pm.totalVirtualTokens, pm.page0Tokens
 }
 
 func (pm *PageManager) EvictPage(id, backend string) bool {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	vp, ok := pm.pages[id]
-	if !ok {
+	if !ok || vp.Pinned {
 		return false
 	}
 	pm.totalVirtualTokens -= vp.EstTokens
@@ -559,6 +770,7 @@ func (pm *PageManager) EvictPage(id, backend string) bool {
 		pm.totalVirtualTokens = 0
 	}
 	slotID := vp.SlotID
+	coldPath := vp.ColdPath
 	delete(pm.pages, id)
 	for i, oid := range pm.order {
 		if oid == id {
@@ -566,8 +778,66 @@ func (pm *PageManager) EvictPage(id, backend string) bool {
 			break
 		}
 	}
+	if coldPath != "" {
+		_ = os.Remove(coldPath)
+	}
 	go bestEffortSlotAction(backend, slotID, "erase", id)
 	return true
+}
+
+func (pm *PageManager) SaveCheckpoint(name, backend string) KVCheckpoint {
+	pm.mu.Lock()
+	activeID := pm.activePageID
+	if activeID == "" {
+		activeID = pm.page0ID
+	}
+	toks := int(pm.lastSinkChars.Load()+pm.lastWindowChars.Load()) / 3
+	ck := KVCheckpoint{
+		Name:      name,
+		CreatedAt: time.Now(),
+		PageID:    activeID,
+		Tokens:    toks,
+		SlotFile:  "ckpt_" + sanitizeName(name),
+	}
+	pm.checkpoints[name] = ck
+	pm.mu.Unlock()
+	go bestEffortSlotAction(backend, 0, "save", ck.SlotFile)
+	return ck
+}
+
+func (pm *PageManager) RewindCheckpoint(name, backend string) (KVCheckpoint, bool) {
+	pm.mu.RLock()
+	ck, ok := pm.checkpoints[name]
+	pm.mu.RUnlock()
+	if !ok {
+		return KVCheckpoint{}, false
+	}
+	go bestEffortSlotAction(backend, 0, "restore", ck.SlotFile)
+	return ck, true
+}
+
+func (pm *PageManager) ListCheckpoints() []KVCheckpoint {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	out := make([]KVCheckpoint, 0, len(pm.checkpoints))
+	for _, ck := range pm.checkpoints {
+		out = append(out, ck)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
+func sanitizeName(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' {
+			sb.WriteRune(r)
+		}
+	}
+	if sb.Len() == 0 {
+		return "default"
+	}
+	return sb.String()
 }
 
 func bestEffortSlotAction(backend string, slotID int, action, pageID string) {
@@ -589,6 +859,22 @@ func bestEffortSlotAction(backend string, slotID int, action, pageID string) {
 var sigRegex = regexp.MustCompile(`^(?:export\s+)?(?:async\s+)?(?:func|def|class|struct|type|interface)\s+[A-Za-z_][A-Za-z0-9_]*[^\n{;]*`)
 var errLineRegex = regexp.MustCompile(`(?i)(error:|fail:|panic:|undefined:|traceback|exception|exit status|syntaxerror)`)
 var pathLineRegex = regexp.MustCompile(`([A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|cpp|cc|h|hpp|rs|md|json))`)
+var identRegex = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]{3,}`)
+
+func extractIdentifiers(content string, limit int) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, m := range identRegex.FindAllString(content, limit*3) {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
 
 func (pm *PageManager) ExtractAndRecordSymbols(filePath, content string) {
 	if filePath == "" || content == "" {
@@ -657,19 +943,16 @@ func compactToolOutput(raw string, maxChars int) (string, bool) {
 			}
 		}
 	}
-	headLen := maxChars / 3
-	tailLen := maxChars / 3
-	head := raw[:headLen]
-	tail := raw[len(raw)-tailLen:]
+	headLen, tailLen := maxChars/3, maxChars/3
 	var sb strings.Builder
-	sb.WriteString(head)
+	sb.WriteString(raw[:headLen])
 	sb.WriteString("\n...[truncated tool output]...\n")
 	if len(errLines) > 0 {
 		sb.WriteString("[Extracted Diagnostics]\n")
 		sb.WriteString(strings.Join(errLines, "\n"))
 		sb.WriteString("\n")
 	}
-	sb.WriteString(tail)
+	sb.WriteString(raw[len(raw)-tailLen:])
 	res := sb.String()
 	if len(res) > maxChars {
 		res = res[:maxChars]
@@ -711,13 +994,11 @@ func inferToolFilePath(msgs []interface{}, idx int) string {
 	return ""
 }
 
-func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg ProxyConfig, oracleRemaining, oracleLimit int, lessonsText string) (int, int, bool) {
+func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg ProxyConfig, oracleRemaining, oracleLimit int, lessonsText string) (int, int, bool, string) {
 	rawMsgs, ok := generic["messages"].([]interface{})
 	if !ok || len(rawMsgs) == 0 {
-		return 0, 0, false
+		return 0, 0, false, ""
 	}
-
-	// 1. Build invariant Attention Sinks prefix + tail symbol ledger.
 	ledger := pm.BuildSymbolLedger(cfg.AgentMode.WorkspaceMapMaxChars)
 	var staticSys string
 	sysIdx := -1
@@ -751,6 +1032,9 @@ func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg 
 	if len(sinkStr) > cfg.MaxPinnedChars {
 		sinkStr = sinkStr[:cfg.MaxPinnedChars]
 	}
+	if cfg.V3Part2.PinnedPage0 && sinkStr != "" {
+		pm.EnsurePage0(sinkStr, cfg)
+	}
 	if sysIdx >= 0 {
 		if m, ok := rawMsgs[sysIdx].(map[string]interface{}); ok {
 			m["content"] = sinkStr
@@ -760,7 +1044,6 @@ func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg 
 		sysIdx = 0
 	}
 
-	// 2. Scrub superseded file reads & truncate oversized tool outputs.
 	latestReadByFile := make(map[string]int)
 	fileAtIdx := make(map[int]string)
 	hasRecentErr := false
@@ -769,8 +1052,7 @@ func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg 
 		if !ok {
 			continue
 		}
-		role, _ := m["role"].(string)
-		if strings.EqualFold(role, "tool") {
+		if role, _ := m["role"].(string); strings.EqualFold(role, "tool") {
 			txt := extractText(m["content"])
 			if f := inferToolFilePath(rawMsgs, i); f != "" {
 				fileAtIdx[i] = f
@@ -792,7 +1074,6 @@ func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg 
 		}
 	}
 
-	// 3. Enforce sliding_window_char_budget while keeping system + first user + tail turns.
 	budget := cfg.AgentMode.SlidingWindowCharBudget
 	totalPostSys := func(list []interface{}) int {
 		sum := 0
@@ -805,7 +1086,6 @@ func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg 
 		}
 		return sum
 	}
-
 	firstUserIdx := -1
 	for i, item := range rawMsgs {
 		if m, ok := item.(map[string]interface{}); ok {
@@ -815,6 +1095,7 @@ func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg 
 			}
 		}
 	}
+	var evictedBuf strings.Builder
 	for totalPostSys(rawMsgs) > budget && len(rawMsgs) > 4 {
 		dropIdx := -1
 		for i := 0; i < len(rawMsgs)-2; i++ {
@@ -827,17 +1108,24 @@ func (pm *PageManager) CompactAgentMessages(generic map[string]interface{}, cfg 
 		if dropIdx < 0 {
 			break
 		}
+		if dm, ok := rawMsgs[dropIdx].(map[string]interface{}); ok {
+			evictedBuf.WriteString(extractText(dm["content"]))
+			evictedBuf.WriteString("\n")
+		}
 		rawMsgs = append(rawMsgs[:dropIdx], rawMsgs[dropIdx+1:]...)
 		if firstUserIdx > dropIdx {
 			firstUserIdx--
 		}
+	}
+	if evictedBuf.Len() > 0 {
+		pm.RegisterPage("archived_turns", evictedBuf.String(), 0, false, cfg)
 	}
 
 	winChars := totalPostSys(rawMsgs)
 	generic["messages"] = rawMsgs
 	pm.lastSinkChars.Store(int64(len(sinkStr)))
 	pm.lastWindowChars.Store(int64(winChars))
-	return len(sinkStr), winChars, hasRecentErr
+	return len(sinkStr), winChars, hasRecentErr, sinkStr
 }
 
 func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines int) (bool, string) {
@@ -846,7 +1134,7 @@ func (pm *PageManager) CheckFullWriteGuard(toolName, argsJSON string, maxLines i
 		return false, ""
 	}
 	var args map[string]interface{}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if json.Unmarshal([]byte(argsJSON), &args) != nil {
 		return false, ""
 	}
 	filePath, _ := args["file_path"].(string)
@@ -877,25 +1165,16 @@ func (pm *PageManager) CheckSymbolCrossCheck(toolName, argsJSON string) (bool, s
 	}
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
-	if len(pm.symbols) == 0 {
-		return false, ""
-	}
-	var knownNames []string
 	for _, sigs := range pm.symbols {
 		for _, s := range sigs {
 			fields := strings.Fields(s)
 			if len(fields) >= 2 {
 				name := strings.Split(fields[1], "(")[0]
-				if len(name) >= 5 {
-					knownNames = append(knownNames, name)
+				if len(name) >= 5 && (strings.Contains(argsJSON, name+"_v2") || strings.Contains(argsJSON, strings.ToLower(name)+"_helper")) {
+					pm.symbolBounces.Add(1)
+					return true, fmt.Sprintf("[paged-proxy symbol cross-check] Verify exact symbol '%s' from Workspace Symbol Ledger before editing.", name)
 				}
 			}
-		}
-	}
-	for _, k := range knownNames {
-		if strings.Contains(argsJSON, k+"_v2") || strings.Contains(argsJSON, strings.ToLower(k)+"_helper") {
-			pm.symbolBounces.Add(1)
-			return true, fmt.Sprintf("[paged-proxy symbol cross-check] Verify exact symbol '%s' from Workspace Symbol Ledger before editing.", k)
 		}
 	}
 	return false, ""
@@ -940,11 +1219,6 @@ func (pm *PageManager) PrebakeWorkspace(cfg ProxyConfig) {
 	if err != nil {
 		return
 	}
-	backends := cfg.ActiveBackends()
-	backend := cfg.Backend
-	if len(backends) > 0 {
-		backend = backends[0]
-	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		f := strings.TrimSpace(line)
 		if f == "" {
@@ -956,7 +1230,7 @@ func (pm *PageManager) PrebakeWorkspace(cfg ProxyConfig) {
 		}
 		pm.ExtractAndRecordSymbols(f, string(data))
 		for i, p := range splitPages(string(data), cfg.PageChars, cfg.OverlapChars) {
-			pm.RegisterPage(fmt.Sprintf("prebake:%s#%d", f, i+1), p, 0, false, cfg.MaxVirtualTokens, backend)
+			pm.RegisterPage(fmt.Sprintf("prebake:%s#%d", f, i+1), p, 0, false, cfg)
 			pm.prebakeCount.Add(1)
 		}
 	}

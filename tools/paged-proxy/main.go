@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -15,17 +16,18 @@ func main() {
 	listenFlag := flag.String("listen", "", "Override listen address from paged_proxy.json")
 	backendFlag := flag.String("backend", "", "Override backend URL from paged_proxy.json")
 	configFlag := flag.String("config", "", "Optional explicit path to paged_proxy.json")
-	selfTestFlag := flag.Bool("self-test", false, "Run offline deterministic self-tests and exit")
+	selfTestFlag := flag.Bool("self-test", false, "Run verbose self-test scorecard and exit")
 	flag.Parse()
 
 	if *selfTestFlag {
 		if err := runBuiltInSelfTest(); err != nil {
-			log.Printf("[paged-proxy] SELF-TEST FAILED: %v", err)
 			os.Exit(1)
 		}
-		log.Printf("[paged-proxy] SELF-TEST PASSED")
 		os.Exit(0)
 	}
+
+	logRing := NewLogRing(200)
+	log.SetOutput(io.MultiWriter(os.Stderr, logRing))
 
 	cfgStore := NewConfigStore(*configFlag)
 	if *backendFlag != "" {
@@ -38,12 +40,15 @@ func main() {
 		listenAddr = *listenFlag
 	}
 
-	pm := NewPageManager()
-	srv := NewProxyServer(cfgStore, pm)
+	statsStore := NewStatsStore(bootCfg.V3Part2.StatsFile)
+	pm := NewPageManager(bootCfg.V3Part2.PagesDir)
+	wd := NewWatchdog(cfgStore, logRing)
+	srv := NewProxyServer(cfgStore, pm, statsStore, wd)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go srv.StartIdlePrebaker(ctx)
+	go wd.StartLoop(ctx)
 
 	httpServer := &http.Server{
 		Addr:              listenAddr,
@@ -53,8 +58,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("[paged-proxy] v3 listening on http://127.0.0.1%s -> backend %s (config: %s)",
-			listenAddr, bootCfg.Backend, cfgStore.Path())
+		log.Printf("[paged-proxy] v3 (Part 2) listening on http://127.0.0.1%s -> backend %s",
+			listenAddr, bootCfg.Backend)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
@@ -74,5 +79,6 @@ func main() {
 		if err := httpServer.Shutdown(shutCtx); err != nil {
 			log.Printf("[paged-proxy] graceful shutdown error: %v", err)
 		}
+		wd.StopManagedProcess()
 	}
 }
