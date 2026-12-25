@@ -32,7 +32,7 @@ class MockLlamaState:
 
 def make_mock_handler(state: MockLlamaState):
     class MockHandler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
+    def log_message(self, format: str, *args: object) -> None:
             pass
 
         def _send_json(self, code: int, obj: dict):
