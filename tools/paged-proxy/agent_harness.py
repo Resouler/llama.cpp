@@ -13,29 +13,30 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        return int(s.getsockname()[1])
 
 
 class MockLlamaState:
-    def __init__(self):
+    def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.page_prompts = []
-        self.agent_payloads = []
-        self.slot_actions = []
+        self.page_prompts: list[str] = []
+        self.agent_payloads: list[dict[str, Any]] = []
+        self.slot_actions: list[str] = []
         self.scan_round = 0
 
 
-def make_mock_handler(state: MockLlamaState):
+def make_mock_handler(state: MockLlamaState) -> type[http.server.BaseHTTPRequestHandler]:
     class MockHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
-        def _send_json(self, code: int, obj: dict):
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             raw = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
@@ -43,23 +44,23 @@ def make_mock_handler(state: MockLlamaState):
             self.end_headers()
             self.wfile.write(raw)
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             if self.path == "/health":
                 self._send_json(200, {"status": "ok"})
             else:
                 self._send_json(404, {"error": "not found"})
 
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length).decode("utf-8") if length else "{}"
-            if self.path.startswith("/slots/"):
+            if self.path.startswith("/slots"):
                 with state.lock:
                     state.slot_actions.append(self.path)
                 self._send_json(200, {"ok": True})
                 return
 
-            req = json.loads(raw)
-            msgs = req.get("messages", [])
+            req: dict[str, Any] = json.loads(raw)
+            msgs: list[dict[str, Any]] = req.get("messages", [])
             last_txt = str(msgs[-1].get("content", "")) if msgs else ""
 
             if "=== PAGE [" in last_txt:
@@ -82,7 +83,7 @@ def make_mock_handler(state: MockLlamaState):
                         self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
                         self.wfile.flush()
                 else:
-                    for part in ["Pivoted cleanly.</think>", "FINAL_RECOVERED"]:
+                    for part in ["Pivoted cleanly.</think>", " FINAL_RECOVERED"]:
                         ev = {"choices": [{"delta": {"content": part}}]}
                         self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
                         self.wfile.flush()
@@ -92,9 +93,13 @@ def make_mock_handler(state: MockLlamaState):
 
             with state.lock:
                 state.agent_payloads.append(req)
-                tools = req.get("tools", [])
+                tools: list[dict[str, Any]] = req.get("tools", [])
                 tool_names = [t.get("function", {}).get("name") for t in tools]
-                if "paged_scan_file" in tool_names and state.scan_round == 0 and any("trigger_virtual_scan" in str(m.get("content", "")) for m in msgs):
+                if (
+                    "paged_scan_file" in tool_names
+                    and state.scan_round == 0
+                    and any("trigger_virtual_scan" in str(m.get("content", "")) for m in msgs)
+                ):
                     state.scan_round += 1
                     scan_target = os.environ.get("HARNESS_SCAN_FILE", "")
                     tc = [{
@@ -108,12 +113,17 @@ def make_mock_handler(state: MockLlamaState):
                     self._send_json(200, {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": tc}}]})
                     return
 
-            self._send_json(200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": f"ECHO_OK:{len(msgs)}"}}]})
+            self._send_json(200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": f"ECHO_OK{len(msgs)}"}}]})
 
     return MockHandler
 
 
-def http_req(url: str, method: str = "GET", payload=None, headers=None):
+def http_req(
+    url: str,
+    method: str = "GET",
+    payload: Any = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, str]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     if payload is not None:
@@ -121,7 +131,7 @@ def http_req(url: str, method: str = "GET", payload=None, headers=None):
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=20) as resp:
-        return resp.status, resp.read().decode("utf-8")
+        return int(resp.status), resp.read().decode("utf-8")
 
 
 def run_suite(proxy_dir: str, binary_path: str) -> None:
@@ -141,7 +151,7 @@ def run_suite(proxy_dir: str, binary_path: str) -> None:
 
         cfg_path = os.path.join(tmp, "paged_proxy.json")
         with open(os.path.join(proxy_dir, "paged_proxy.json"), "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+            cfg: dict[str, Any] = json.load(f)
         cfg["listen"] = f":{proxy_port}"
         cfg["backend"] = f"http://127.0.0.1:{mock_port}"
         cfg["page_chars"] = 500
@@ -173,7 +183,7 @@ def run_suite(proxy_dir: str, binary_path: str) -> None:
             _, html = http_req(base + "/")
             assert "Turtle Me a Coffee" in html, "Missing support footer in dashboard.html"
             _, st_raw = http_req(base + "/v1/status")
-            st = json.loads(st_raw)
+            st: dict[str, Any] = json.loads(st_raw)
             assert st["support_url"] == "https://resouler.github.io", "Unexpected support_url"
 
             # 2. Metadata short-circuit check
@@ -189,24 +199,24 @@ def run_suite(proxy_dir: str, binary_path: str) -> None:
                 "model": "bonsai",
                 "messages": [{"role": "user", "content": big_doc + "\n\nExtract TARGET_SYMBOL"}],
             })
-            assert "TARGET_SYMBOL" in mr_raw, f"map_reduce extract missing: {mr_raw}"
+            assert "TARGET_SYMBOL" in mr_raw, f"map_reduce extract missing {mr_raw}"
             assert len(state.page_prompts) >= 1, "Stage-1 page sweep did not execute"
 
             # 4. Agent mode virtual paged_scan_file interception + sliding-window compaction
-            msgs = [{"role": "system", "content": "You are a coding agent."}]
+            msgs: list[dict[str, Any]] = [{"role": "system", "content": "You are a coding agent."}]
             for i in range(15):
-                msgs.append({"role": "user", "content": f"Step {i}: trigger_virtual_scan" if i == 14 else f"Turn {i}"})
-                msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"foo.go"}'}}]})
+                msgs.append({"role": "user", "content": f"Step {i} trigger_virtual_scan" if i == 14 else f"Turn {i}"})
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "foo.go"}'}}]})
                 msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": ("func Alpha() {}\n" * 60)})
             _, ag_raw = http_req(base + "/v1/chat/completions", "POST", {
                 "model": "bonsai",
                 "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
                 "messages": msgs,
             })
-            assert "ECHO_OK" in ag_raw, f"Agent response failed: {ag_raw}"
+            assert "ECHO_OK" in ag_raw, f"Agent response failed {ag_raw}"
             last_req = state.agent_payloads[-1]
             post_sys_chars = sum(len(str(m.get("content", ""))) for m in last_req["messages"] if m.get("role") != "system")
-            assert post_sys_chars <= 2400, f"Sliding window exceeded budget: {post_sys_chars}"
+            assert post_sys_chars <= 2400, f"Sliding window exceeded budget {post_sys_chars}"
 
             # 5. Streaming Pinball Nudge loop-breaker check
             _, sse_raw = http_req(base + "/v1/chat/completions", "POST", {
@@ -215,16 +225,16 @@ def run_suite(proxy_dir: str, binary_path: str) -> None:
                 "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
                 "messages": [{"role": "user", "content": "Debug loop"}],
             })
-            assert "Wait—step back" in sse_raw and "FINAL_RECOVERED" in sse_raw, f"Pinball Nudge failed: {sse_raw}"
+            assert "Wait—step back" in sse_raw and "FINAL_RECOVERED" in sse_raw, f"Pinball Nudge failed {sse_raw}"
 
             # 6. Pages & Config endpoints
             _, pages_raw = http_req(base + "/v1/pages")
-            pages_obj = json.loads(pages_raw)
-            assert pages_obj["virtual_pages_count"] if "virtual_pages_count" in pages_obj else len(pages_obj["pages"]) >= 1
+            pages_obj: dict[str, Any] = json.loads(pages_raw)
+            assert (pages_obj["virtual_pages_count"] if "virtual_pages_count" in pages_obj else len(pages_obj["pages"])) >= 1
             _, final_st_raw = http_req(base + "/v1/status")
-            final_st = json.loads(final_st_raw)
+            final_st: dict[str, Any] = json.loads(final_st_raw)
             assert final_st["nudge_events_triggered"] >= 1, "Nudge counter did not increment"
-            print("[harness] ALL 6 CHECKS PASSED:", json.dumps({
+            print("[harness] ALL 6 CHECKS PASSED", json.dumps({
                 "map_reduce_reqs": final_st["requests_map_reduce"],
                 "agent_reqs": final_st["requests_agent"],
                 "nudges": final_st["nudge_events_triggered"],
@@ -239,7 +249,7 @@ def run_suite(proxy_dir: str, binary_path: str) -> None:
             server.shutdown()
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="paged_proxy v3 self-test & debugging loop")
     parser.add_argument("--dir", default=".", help="Directory containing Go sources")
     parser.add_argument("--binary", default="", help="Prebuilt paged_proxy binary path")
@@ -248,7 +258,7 @@ def main():
 
     proxy_dir = os.path.abspath(args.dir)
     binary = args.binary
-    built_tmp = None
+    built_tmp: str | None = None
 
     for attempt in range(1, args.loop + 1):
         try:
